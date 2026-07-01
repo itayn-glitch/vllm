@@ -88,6 +88,15 @@ if TYPE_CHECKING:
     VLLM_FLOAT32_MATMUL_PRECISION: Literal["highest", "high", "medium"] = "highest"
     VLLM_BATCH_INVARIANT: bool = False
     VLLM_TRITON_ATTN_USE_TD: bool | None = None
+    VLLM_USE_GEMMA4_SLIDING_PREFILL_SPECIALIZATION: bool = False
+    VLLM_GEMMA4_SLIDING_PREFILL_LOG_INTERVAL: int = 1000
+    VLLM_USE_GEMMA4_GROUPED_DECODE_SPECIALIZATION: bool = False
+    VLLM_GEMMA4_GROUPED_DECODE_LOG_INTERVAL: int = 1000
+    VLLM_GEMMA4_GROUPED_DECODE_MIN_BATCH: int = 0
+    VLLM_GEMMA4_DECODE_ROUTE_LOG_INTERVAL: int = 0
+    VLLM_WONDERFUL_TRITON_ATTN_DECODE_SEGMENTS: int | None = None
+    VLLM_WONDERFUL_TRITON_ATTN_DECODE_NUM_STAGES: int | None = None
+    VLLM_WONDERFUL_TRITON_ATTN_DECODE_NUM_WARPS: int | None = None
     VLLM_GPU_SYNC_CHECK: Literal["warn", "error"] | None = None
     MAX_JOBS: str | None = None
     NVCC_THREADS: str | None = None
@@ -585,6 +594,39 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # ``0`` forces TD off.  Useful for A/B benchmarking the TD path.
     "VLLM_TRITON_ATTN_USE_TD": lambda: {"1": True, "0": False}.get(
         os.getenv("VLLM_TRITON_ATTN_USE_TD", "").strip()
+    ),
+    "VLLM_USE_GEMMA4_SLIDING_PREFILL_SPECIALIZATION": lambda: bool(
+        int(os.getenv("VLLM_USE_GEMMA4_SLIDING_PREFILL_SPECIALIZATION", "0"))
+    ),
+    "VLLM_GEMMA4_SLIDING_PREFILL_LOG_INTERVAL": lambda: int(
+        os.getenv("VLLM_GEMMA4_SLIDING_PREFILL_LOG_INTERVAL", "1000")
+    ),
+    "VLLM_USE_GEMMA4_GROUPED_DECODE_SPECIALIZATION": lambda: bool(
+        int(os.getenv("VLLM_USE_GEMMA4_GROUPED_DECODE_SPECIALIZATION", "0"))
+    ),
+    "VLLM_GEMMA4_GROUPED_DECODE_LOG_INTERVAL": lambda: int(
+        os.getenv("VLLM_GEMMA4_GROUPED_DECODE_LOG_INTERVAL", "1000")
+    ),
+    "VLLM_GEMMA4_GROUPED_DECODE_MIN_BATCH": lambda: int(
+        os.getenv("VLLM_GEMMA4_GROUPED_DECODE_MIN_BATCH", "0")
+    ),
+    "VLLM_GEMMA4_DECODE_ROUTE_LOG_INTERVAL": lambda: int(
+        os.getenv("VLLM_GEMMA4_DECODE_ROUTE_LOG_INTERVAL", "0")
+    ),
+    "VLLM_WONDERFUL_TRITON_ATTN_DECODE_SEGMENTS": lambda: (
+        int(value)
+        if (value := os.getenv("VLLM_WONDERFUL_TRITON_ATTN_DECODE_SEGMENTS"))
+        else None
+    ),
+    "VLLM_WONDERFUL_TRITON_ATTN_DECODE_NUM_STAGES": lambda: (
+        int(value)
+        if (value := os.getenv("VLLM_WONDERFUL_TRITON_ATTN_DECODE_NUM_STAGES"))
+        else None
+    ),
+    "VLLM_WONDERFUL_TRITON_ATTN_DECODE_NUM_WARPS": lambda: (
+        int(value)
+        if (value := os.getenv("VLLM_WONDERFUL_TRITON_ATTN_DECODE_NUM_WARPS"))
+        else None
     ),
     # If set, enable PyTorch's GPU<->CPU synchronization debug mode around
     # the worker's `execute_model` and `sample_tokens` calls. Valid values

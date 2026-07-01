@@ -40,6 +40,12 @@ from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
     triton_reshape_and_cache_flash,
     triton_reshape_and_cache_flash_per_token_head_quant,
 )
+from vllm.v1.attention.ops.triton_gemma4_sliding_prefill_attention import (
+    gemma4_sliding_prefill_attention,
+)
+from vllm.v1.attention.ops.triton_gemma4_grouped_decode_attention import (
+    gemma4_grouped_sliding_decode_attention,
+)
 from vllm.v1.attention.ops.triton_unified_attention import unified_attention
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -149,7 +155,10 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
                 key=lambda x: abs(x - self.seq_threshold_3D),
             )
 
-        self.num_par_softmax_segments = NUM_PAR_SOFTMAX_SEGMENTS
+        self.num_par_softmax_segments = (
+            envs.VLLM_WONDERFUL_TRITON_ATTN_DECODE_SEGMENTS
+            or NUM_PAR_SOFTMAX_SEGMENTS
+        )
         headdim_padded = next_power_of_2(self.headdim)
         self.softmax_segm_output = torch.empty(
             (
@@ -535,6 +544,37 @@ class TritonAttentionImpl(AttentionImpl):
             self.use_td = current_platform.is_xpu()
         else:
             self.use_td = td_override
+        self.use_gemma4_sliding_prefill_specialization = (
+            envs.VLLM_USE_GEMMA4_SLIDING_PREFILL_SPECIALIZATION
+        )
+        self.use_gemma4_grouped_decode_specialization = (
+            envs.VLLM_USE_GEMMA4_GROUPED_DECODE_SPECIALIZATION
+        )
+        self._sliding_prefill_attempts = 0
+        self._sliding_prefill_hits = 0
+        self._sliding_prefill_misses: dict[str, int] = {}
+        self._sliding_prefill_first_hit_logged = False
+        self._sliding_prefill_log_interval = max(
+            0, envs.VLLM_GEMMA4_SLIDING_PREFILL_LOG_INTERVAL
+        )
+        self._grouped_decode_attempts = 0
+        self._grouped_decode_hits = 0
+        self._grouped_decode_first_hit_logged = False
+        self._grouped_decode_log_interval = max(
+            0, envs.VLLM_GEMMA4_GROUPED_DECODE_LOG_INTERVAL
+        )
+        self._grouped_decode_min_batch = max(
+            0, envs.VLLM_GEMMA4_GROUPED_DECODE_MIN_BATCH
+        )
+        self._decode_route_attempts = 0
+        self._decode_route_3d = 0
+        self._decode_route_2d = 0
+        self._decode_route_non_decode = 0
+        self._decode_route_log_interval = max(
+            0, envs.VLLM_GEMMA4_DECODE_ROUTE_LOG_INTERVAL
+        )
+        self._decode_num_stages = envs.VLLM_WONDERFUL_TRITON_ATTN_DECODE_NUM_STAGES
+        self._decode_num_warps = envs.VLLM_WONDERFUL_TRITON_ATTN_DECODE_NUM_WARPS
 
     def forward(
         self,
@@ -644,6 +684,96 @@ class TritonAttentionImpl(AttentionImpl):
 
         mm_prefix_range_tensor = attn_metadata.mm_prefix_range_tensor
 
+        if (
+            self.use_gemma4_grouped_decode_specialization
+            and self.attn_type == AttentionType.DECODER
+            and max_seqlen_q == 1
+            and seqused_k.shape[0] >= self._grouped_decode_min_batch
+            and attn_metadata.causal is True
+            and not self._is_per_token_head_quant
+        ):
+            q_view = query[:num_actual_tokens]
+            out_view = output[:num_actual_tokens]
+            q_descale_arg = layer._q_scale_float if q_descale is not None else None
+            k_descale_arg = layer._k_scale_float if k_descale is not None else None
+            v_descale_arg = layer._v_scale_float if v_descale is not None else None
+            grouped_hit = gemma4_grouped_sliding_decode_attention(
+                q=q_view,
+                k=key_cache,
+                v=value_cache,
+                out=out_view,
+                seqused_k=seqused_k,
+                block_table=block_table,
+                q_descale=q_descale_arg,
+                k_descale=k_descale_arg,
+                v_descale=v_descale_arg,
+                kv_quant_mode=self._kv_quant_mode,
+                softmax_scale=self.scale,
+                window_size=self.sliding_window,
+                softcap=self.logits_soft_cap,
+                output_scale=output_scale,
+                qq_bias=None,
+                sinks=self.sinks,
+                mm_prefix_range=mm_prefix_range_tensor,
+                chunk_lookback=self.chunk_lookback,
+                use_td=self.use_td,
+            )
+            self._record_grouped_decode_result(
+                grouped_hit, max_seqlen_q, max_seqlen_k
+            )
+            if grouped_hit:
+                return output
+
+        if self.use_gemma4_sliding_prefill_specialization:
+            q_view = query[:num_actual_tokens]
+            out_view = output[:num_actual_tokens]
+            q_descale_arg = layer._q_scale_float if q_descale is not None else None
+            k_descale_arg = layer._k_scale_float if k_descale is not None else None
+            v_descale_arg = layer._v_scale_float if v_descale is not None else None
+            miss_reason = gemma4_sliding_prefill_attention(
+                q=q_view,
+                k=key_cache,
+                v=value_cache,
+                out=out_view,
+                cu_seqlens_q=cu_seqlens_q,
+                max_seqlen_q=max_seqlen_q,
+                seqused_k=seqused_k,
+                max_seqlen_k=max_seqlen_k,
+                block_table=block_table,
+                q_descale=q_descale_arg,
+                k_descale=k_descale_arg,
+                v_descale=v_descale_arg,
+                kv_quant_mode=self._kv_quant_mode,
+                softmax_scale=self.scale,
+                causal=attn_metadata.causal,
+                window_size=self.sliding_window,
+                softcap=self.logits_soft_cap,
+                output_scale=output_scale,
+                alibi_slopes=self.alibi_slopes,
+                use_alibi_sqrt=self.use_alibi_sqrt,
+                qq_bias=None,
+                sinks=self.sinks,
+                mm_prefix_range=mm_prefix_range_tensor,
+                chunk_lookback=self.chunk_lookback,
+                use_td=self.use_td,
+            )
+            self._record_sliding_prefill_result(
+                miss_reason, max_seqlen_q, max_seqlen_k
+            )
+            if miss_reason is None:
+                return output
+
+        if self._decode_route_log_interval:
+            self._record_unified_attention_route(
+                max_seqlen_q=max_seqlen_q,
+                num_seqs=seqused_k.shape[0],
+                seq_threshold_3D=seq_threshold_3D,
+                num_par_softmax_segments=num_par_softmax_segments,
+                softmax_segm_output=softmax_segm_output,
+                softmax_segm_max=softmax_segm_max,
+                softmax_segm_expsum=softmax_segm_expsum,
+            )
+
         unified_attention(
             q=query[:num_actual_tokens],
             k=key_cache,
@@ -676,9 +806,131 @@ class TritonAttentionImpl(AttentionImpl):
             v_scale_cache=v_scale_cache,
             chunk_lookback=self.chunk_lookback,
             use_td=self.use_td,
+            decode_num_stages=self._decode_num_stages,
+            decode_num_warps=self._decode_num_warps,
         )
 
         return output
+
+    def _record_unified_attention_route(
+        self,
+        max_seqlen_q: int,
+        num_seqs: int,
+        seq_threshold_3D: int | None,
+        num_par_softmax_segments: int | None,
+        softmax_segm_output: torch.Tensor | None,
+        softmax_segm_max: torch.Tensor | None,
+        softmax_segm_expsum: torch.Tensor | None,
+    ) -> None:
+        self._decode_route_attempts += 1
+        if max_seqlen_q != 1:
+            self._decode_route_non_decode += 1
+        else:
+            use_3d = not (
+                seq_threshold_3D is None
+                or num_par_softmax_segments is None
+                or softmax_segm_output is None
+                or softmax_segm_max is None
+                or softmax_segm_expsum is None
+                or num_seqs > seq_threshold_3D
+                or envs.VLLM_BATCH_INVARIANT
+            )
+            if use_3d:
+                self._decode_route_3d += 1
+            else:
+                self._decode_route_2d += 1
+
+        interval = self._decode_route_log_interval
+        if self._decode_route_attempts % interval != 0:
+            return
+
+        logger.info(
+            "Gemma4 unified attention route stats: attempts=%d decode_3d=%d "
+            "decode_2d=%d non_decode=%d seq_threshold_3D=%s segments=%s "
+            "decode_num_stages=%s decode_num_warps=%s",
+            self._decode_route_attempts,
+            self._decode_route_3d,
+            self._decode_route_2d,
+            self._decode_route_non_decode,
+            seq_threshold_3D,
+            num_par_softmax_segments,
+            self._decode_num_stages,
+            self._decode_num_warps,
+        )
+
+    def _record_grouped_decode_result(
+        self,
+        hit: bool,
+        max_seqlen_q: int,
+        max_seqlen_k: int,
+    ) -> None:
+        self._grouped_decode_attempts += 1
+        if hit:
+            self._grouped_decode_hits += 1
+            if not self._grouped_decode_first_hit_logged:
+                self._grouped_decode_first_hit_logged = True
+                logger.info(
+                    "Gemma4 grouped decode specialization first hit: "
+                    "q_len=%d kv_len=%d",
+                    max_seqlen_q,
+                    max_seqlen_k,
+                )
+
+        interval = self._grouped_decode_log_interval
+        if interval == 0 or self._grouped_decode_attempts % interval != 0:
+            return
+
+        logger.info(
+            "Gemma4 grouped decode specialization stats: attempts=%d hits=%d "
+            "misses=%d",
+            self._grouped_decode_attempts,
+            self._grouped_decode_hits,
+            self._grouped_decode_attempts - self._grouped_decode_hits,
+        )
+
+    def _record_sliding_prefill_result(
+        self,
+        miss_reason: str | None,
+        max_seqlen_q: int,
+        max_seqlen_k: int,
+    ) -> None:
+        self._sliding_prefill_attempts += 1
+        if miss_reason is None:
+            self._sliding_prefill_hits += 1
+            if not self._sliding_prefill_first_hit_logged:
+                self._sliding_prefill_first_hit_logged = True
+                logger.info(
+                    "Gemma4 sliding-prefill specialization first hit: "
+                    "q_len=%d seq_len=%d",
+                    max_seqlen_q,
+                    max_seqlen_k,
+                )
+        else:
+            self._sliding_prefill_misses[miss_reason] = (
+                self._sliding_prefill_misses.get(miss_reason, 0) + 1
+            )
+
+        interval = self._sliding_prefill_log_interval
+        if interval == 0 or self._sliding_prefill_attempts % interval != 0:
+            return
+
+        misses = self._sliding_prefill_attempts - self._sliding_prefill_hits
+        top_misses = ", ".join(
+            f"{reason}={count}"
+            for reason, count in sorted(
+                self._sliding_prefill_misses.items(),
+                key=lambda item: item[1],
+                reverse=True,
+            )[:8]
+        )
+        logger.info(
+            "Gemma4 sliding-prefill specialization stats: attempts=%d hits=%d "
+            "misses=%d miss_reasons=%s",
+            self._sliding_prefill_attempts,
+            self._sliding_prefill_hits,
+            misses,
+            top_misses or "none",
+        )
 
     def _pth_key_value_caches(
         self, kv_cache: torch.Tensor
