@@ -53,6 +53,20 @@ class Sampler:
         self.num_speculative_tokens = num_speculative_tokens
         self.use_flashinfer = flashinfer_sampler_supported()
 
+        # Persistent fp32 scratch buffer for apply_sampling_params, reused
+        # every step instead of a fresh torch.empty_like() allocation.
+        # Upper bound: max_num_reqs rows for the plain (non-spec) sampler
+        # path, or max_num_reqs * num_speculative_tokens rows for the
+        # rejection-sampler verify path (see RejectionSampler.__call__).
+        self.max_num_reqs = max_num_reqs
+        self.vocab_size = vocab_size
+        self._fp32_logits_buffer = torch.empty(
+            max_num_reqs * max(num_speculative_tokens, 1),
+            vocab_size,
+            dtype=torch.float32,
+            device=device,
+        )
+
     def add_request(
         self, req_idx: int, prompt_len: int, sampling_params: SamplingParams
     ) -> None:
@@ -153,8 +167,18 @@ class Sampler:
         expanded_local_pos: torch.Tensor,
         skip_top_k_top_p: bool = False,
     ) -> torch.Tensor:
-        # Copy logits to a new FP32 tensor.
-        logits = torch.empty_like(logits, dtype=torch.float32).copy_(logits)
+        # Copy logits into a persistent FP32 scratch buffer, reused every
+        # step. Falls back to a fresh allocation if the incoming shape
+        # doesn't fit the precomputed upper bound (defensive; should not
+        # happen in normal operation -- see __init__).
+        num_rows, num_cols = logits.shape[0], logits.shape[1]
+        buf = self._fp32_logits_buffer
+        if num_rows <= buf.shape[0] and num_cols == buf.shape[1]:
+            fp32_logits = buf[:num_rows]
+            fp32_logits.copy_(logits)
+            logits = fp32_logits
+        else:
+            logits = torch.empty_like(logits, dtype=torch.float32).copy_(logits)
 
         # Apply logit bias (e.g., allowed_token_ids, min_tokens) in place.
         self.logit_bias_state.apply_logit_bias(

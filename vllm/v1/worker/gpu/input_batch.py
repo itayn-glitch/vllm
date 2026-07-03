@@ -31,6 +31,28 @@ class InputBuffers:
         self.dcp_local_seq_lens = torch.zeros(
             max_num_reqs, dtype=torch.int32, device=device
         )
+        # Persistent scratch for combine_sampled_and_draft_tokens's output.
+        # Upper-bounded by max_num_tokens (total_num_logits can never exceed
+        # the number of scheduled tokens in the batch). Sliced to the actual
+        # num_logits each step instead of allocating a fresh tensor.
+        self.logits_indices = torch.zeros(
+            max_num_tokens, dtype=torch.int64, device=device
+        )
+        # Persistent (non-pinned) CPU staging buffer for query_start_loc_np,
+        # reused every step to avoid the np.empty() allocation.
+        #
+        # NOTE: deliberately NOT pre-pinned. async_copy_to_gpu() pins
+        # non-pinned inputs via `x.pin_memory()`, which for a non-pinned
+        # source makes a *fresh defensive copy* into new pinned memory before
+        # the async H2D copy -- this is what makes the subsequent
+        # non_blocking=True device copy safe to overlap with the next step's
+        # CPU-side writes to this buffer. If this buffer were already pinned,
+        # pin_memory() would become a no-op (return self) and the async H2D
+        # copy would read directly from this buffer, racing against the next
+        # step overwriting it before the copy completes. No other
+        # async_copy_to_gpu call site in this file pre-pins its source for
+        # this reason; keep this one consistent.
+        self.query_start_loc_np = np.empty(max_num_reqs + 1, dtype=np.int32)
 
 
 @dataclass
@@ -66,6 +88,13 @@ class InputBatch:
     seq_lens: torch.Tensor
     # [num_reqs] CPU upper bound on seq_lens (see CommonAttentionMetadata).
     seq_lens_cpu_upper_bound: torch.Tensor
+    # max(seq_lens_cpu_upper_bound[:num_reqs]), precomputed on the CPU/numpy
+    # side at construction time (seq_lens_cpu_upper_bound is already a CPU
+    # tensor -- see prepare_inputs -- so this avoids a redundant CPU tensor
+    # slice+reduce+item() dispatch in hot per-step consumers, e.g. the draft
+    # speculator). Value is bit-identical to
+    # `int(seq_lens_cpu_upper_bound[:num_reqs].max().item())`.
+    seq_lens_cpu_upper_bound_max: int
     # [num_reqs]
     dcp_local_seq_lens: torch.Tensor | None
     # [num_reqs]
@@ -148,6 +177,7 @@ class InputBatch:
         cu_num_logits_np = np.arange(num_reqs + 1, dtype=np.int32)
         # Dummy: seq_len == query_len (fresh-prefill shape).
         seq_lens_cpu_upper_bound = torch.from_numpy(num_scheduled_tokens.copy())
+        seq_lens_cpu_upper_bound_max = int(num_scheduled_tokens.max())
         return cls(
             req_ids=req_ids,
             num_reqs=num_reqs,
@@ -165,6 +195,7 @@ class InputBatch:
             query_start_loc_np=query_start_loc_np,
             seq_lens=seq_lens,
             seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
+            seq_lens_cpu_upper_bound_max=seq_lens_cpu_upper_bound_max,
             dcp_local_seq_lens=None,
             num_computed_tokens_np=np.zeros(num_reqs, dtype=np.int32),
             prefill_len_np=np.zeros(num_reqs, dtype=np.int32),
@@ -369,6 +400,7 @@ def combine_sampled_and_draft_tokens(
     draft_tokens: torch.Tensor,
     cu_num_logits: torch.Tensor,
     num_logits: int,
+    out: torch.Tensor,
     num_new_sampled_tokens: int = 1,  # excl accepted draft tokens, a.k.a bonus tokens
 ) -> torch.Tensor:
     assert num_new_sampled_tokens in (0, 1), (
@@ -378,11 +410,13 @@ def combine_sampled_and_draft_tokens(
     num_reqs = idx_mapping.shape[0]
     num_speculative_steps = draft_tokens.shape[-1]
 
-    logits_indices = torch.empty(
-        num_logits,
-        dtype=torch.int64,
-        device=input_ids.device,
+    # Persistent scratch buffer (InputBuffers.logits_indices), sliced to the
+    # actual num_logits for this step instead of a fresh torch.empty() alloc.
+    assert num_logits <= out.shape[0], (
+        f"num_logits={num_logits} exceeds persistent logits_indices buffer "
+        f"of size {out.shape[0]}"
     )
+    logits_indices = out[:num_logits]
     _combine_sampled_and_draft_tokens_kernel[(num_reqs,)](
         input_ids,
         idx_mapping,

@@ -926,7 +926,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Get query_start_loc.
         # num_reqs_padded is None for PIECEWISE graphs (no request padding needed)
         num_reqs_padded = batch_desc.num_reqs or num_reqs
-        query_start_loc_np = np.empty(self.max_num_reqs + 1, dtype=np.int32)
+        # Persistent pinned staging buffer (see InputBuffers), reused every
+        # step instead of a fresh np.empty() + implicit pin_memory() copy.
+        query_start_loc_np = self.input_buffers.query_start_loc_np
         query_start_loc_np[0] = 0
         np.cumsum(num_scheduled_tokens, out=query_start_loc_np[1 : num_reqs + 1])
         # Pad for full CUDA graph mode.
@@ -987,7 +989,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.req_states.draft_tokens,
             cu_num_logits,
             total_num_logits,
-            self.model_state.num_new_sampled_tokens_per_step,
+            out=self.input_buffers.logits_indices,
+            num_new_sampled_tokens=self.model_state.num_new_sampled_tokens_per_step,
         )
 
         # CPU upper bound on seq_lens; padded entries left at zero.
@@ -999,6 +1002,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             out=seq_lens_cpu_upper_bound_np[:num_reqs],
         )
         seq_lens_cpu_upper_bound = torch.from_numpy(seq_lens_cpu_upper_bound_np)
+        # Precompute the max on the CPU/numpy side (data is already resident
+        # on the host here) so hot consumers (e.g. the draft speculator) don't
+        # need to redo a CPU tensor slice+reduce+item() dispatch every step.
+        seq_lens_cpu_upper_bound_max = (
+            int(seq_lens_cpu_upper_bound_np[:num_reqs].max()) if num_reqs > 0 else 0
+        )
 
         max_seq_len_np = None
         if self.use_pp:
@@ -1027,6 +1036,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             query_start_loc_np=query_start_loc_np,
             seq_lens=seq_lens,
             seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
+            seq_lens_cpu_upper_bound_max=seq_lens_cpu_upper_bound_max,
             dcp_local_seq_lens=dcp_local_seq_lens,
             num_computed_tokens_np=num_computed_tokens_np,
             prefill_len_np=prefill_len_np,
