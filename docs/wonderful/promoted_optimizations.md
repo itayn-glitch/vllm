@@ -6,7 +6,7 @@ Updated: 2026-07-03
 
 - Fork: `/Users/itay.n/Desktop/workspace/wonderful/gemma-vllm-wonderful`
 - Branch: `wonderful/gemma4-latency`
-- Current promoted commit: `74faf18 Promote Gemma grouped decode c1-c8 candidate`
+- Current promoted commit: `e6dc34d Promote Gemma MTP rows80 verifier candidate`
 
 This branch is the maintained integration branch for promoted Gemma4 H100
 latency work. Other worktrees may contain experiments, but they are not
@@ -49,7 +49,7 @@ Serving shape used for the promoted endpoint:
 | Grouped q_len==1 sliding decode | Promoted with guard | Enabled only for batches `>=15` via `VLLM_GEMMA4_GROUPED_DECODE_MIN_BATCH=15`. |
 | Decode route counters / harness | Included | Useful for proving 2D/3D/grouped route coverage during future runs. |
 | Epicurus grouped global decode | Integrated experimental | Default off behind `VLLM_USE_GEMMA4_GROUPED_GLOBAL_DECODE_SPECIALIZATION=1`; direct kernel wins did not improve c1-c8 TTFS. |
-| MTP4 small-q 3D verifier | Default-off candidate | `rows80`, `segments=16` covers c1-c16 and improves MTP verifier cost, but is not safe default-on because c4-c16 TTFS remains above 150ms. |
+| MTP4 small-q 3D verifier | Promoted default-off c1-c8 candidate | `rows80`, `segments=16` covers c1-c16 mechanically. Fresh post-commit c1-c8 improves over grouped-only; c16 is not a stable headline yet. |
 
 ## Benchmark Gate
 
@@ -91,7 +91,7 @@ active sequence, so c16 requires `16 * 5 = 80` rows. This contract covers c1,
 c4, c8, c15, and c16, and should reject c17+ unless the production target
 explicitly changes.
 
-Best served evidence:
+Best served evidence from Copernicus' promotion runs:
 
 | c | TTFT p50 | TTFS p50 | Total p50 | Notes |
 | ---: | ---: | ---: | ---: | --- |
@@ -111,6 +111,39 @@ Remote artifacts:
 Decision: keep this as the c1-c16 default-off spec candidate. Do not run c24/c32
 row sweeps for this lane. The remaining gap is early accepted-token coverage and
 target/logits pass cost, not scratch-row capacity.
+
+Fresh post-commit bench on `e6dc34d`:
+
+| c | TTFT p50/p95 | TTFS p50/p95 | Total p50/p95 | Output tok/s | Failures |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 70/103ms | 115/179ms | 363/540ms | 133 | 0/80 |
+| 4 | 78/134ms | 149/243ms | 482/692ms | 381 | 0/80 |
+| 8 | 101/215ms | 172/299ms | 616/884ms | 522 | 0/80 |
+| 16 | 153/404ms | 267/1154ms | 893/1774ms | 558 | 0/80 |
+
+Artifact:
+
+- `/opt/dlami/nvme/gbench/e6dc34d-g3-053411/postcommit_e6dc34d_mtp4_rows80_c1_c4_c8_c16_20260703T053909Z.json`
+
+Post-commit metrics:
+
+- Accepted tokens/pass: `2.75`.
+- Draft-token acceptance: `68.8%`.
+- Prefix-cache hit rate: `99.2%`.
+- Preemptions: `0`.
+
+Delta against the original grouped-only promoted baseline:
+
+| c | Grouped-only TTFS p50 | MTP rows80 TTFS p50 | Delta |
+| ---: | ---: | ---: | ---: |
+| 1 | 202ms | 115ms | -87ms |
+| 4 | 236ms | 149ms | -87ms |
+| 8 | 264ms | 172ms | -92ms |
+
+Interpretation: `e6dc34d` is the stronger c1-c8 candidate than grouped-only.
+Do not use the post-commit c16 row as the headline c16 claim; it regressed
+relative to the earlier Copernicus c16 artifact and the benchmark warned the
+threaded client may be capping throughput at that rung.
 
 Promotion lock:
 
