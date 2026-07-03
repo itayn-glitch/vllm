@@ -46,6 +46,10 @@ void per_token_group_quant_int8(const torch::stable::Tensor& input,
 torch::stable::Tensor permute_cols(torch::stable::Tensor const& A,
                                    torch::stable::Tensor const& perm);
 
+torch::stable::Tensor wonderful_two_pool_partition(
+    torch::stable::Tensor const& generated_tokens,
+    torch::stable::Tensor const& is_prefill, int64_t sprint_tokens);
+
 #ifndef USE_ROCM
 bool cutlass_scaled_mm_supports_fp8(int64_t cuda_device_capability);
 bool cutlass_scaled_mm_supports_block_fp8(int64_t cuda_device_capability);

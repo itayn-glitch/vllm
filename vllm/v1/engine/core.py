@@ -222,6 +222,10 @@ class EngineCore:
             self.step if self.batch_queue is None else self.step_with_batch_queue
         )
         self.async_scheduling = vllm_config.scheduler_config.async_scheduling
+        self.wonderful_pending_spec_scheduler_output: SchedulerOutput | None = None
+        self.wonderful_two_pool_engine_split = (
+            os.environ.get("VLLM_WONDERFUL_TWO_POOL_ENGINE_SPLIT") == "1"
+        )
 
         self.aborts_queue = queue.Queue[list[str]]()
 
@@ -476,18 +480,9 @@ class EngineCore:
         Overridden by the DP engine core; never throttles otherwise."""
         return False
 
-    def step(self) -> tuple[dict[int, EngineCoreOutputs], bool]:
-        """Schedule, execute, and make output.
-
-        Returns tuple of outputs and a flag indicating whether the model
-        was executed.
-        """
-
-        # Check for any requests remaining in the scheduler - unfinished,
-        # or finished and not yet removed from the batch.
-        if not self.scheduler.has_requests():
-            return {}, False
-        scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+    def _execute_scheduler_output(
+        self, scheduler_output: SchedulerOutput
+    ) -> dict[int, EngineCoreOutputs]:
         future = self.model_executor.execute_model(scheduler_output, non_block=True)
         grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
         with (
@@ -504,6 +499,36 @@ class EngineCore:
         engine_core_outputs = self.scheduler.update_from_output(
             scheduler_output, model_output
         )
+        return engine_core_outputs
+
+    def step(self) -> tuple[dict[int, EngineCoreOutputs], bool]:
+        """Schedule, execute, and make output.
+
+        Returns tuple of outputs and a flag indicating whether the model
+        was executed.
+        """
+
+        if self.wonderful_pending_spec_scheduler_output is not None:
+            scheduler_output = self.wonderful_pending_spec_scheduler_output
+            self.wonderful_pending_spec_scheduler_output = None
+            return (
+                self._execute_scheduler_output(scheduler_output),
+                scheduler_output.total_num_scheduled_tokens > 0,
+            )
+
+        # Check for any requests remaining in the scheduler - unfinished,
+        # or finished and not yet removed from the batch.
+        if not self.scheduler.has_requests():
+            return {}, False
+        scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+        if (
+            self.wonderful_two_pool_engine_split
+            and (split := scheduler_output.wonderful_two_pool_split()) is not None
+        ):
+            self.wonderful_pending_spec_scheduler_output = split.spec
+            scheduler_output = split.sprint
+
+        engine_core_outputs = self._execute_scheduler_output(scheduler_output)
 
         return engine_core_outputs, scheduler_output.total_num_scheduled_tokens > 0
 
@@ -543,8 +568,23 @@ class EngineCore:
 
         model_executed = False
         deferred_scheduler_output = None
-        if self.scheduler.has_requests():
+        force_process_current_output = False
+        if self.wonderful_pending_spec_scheduler_output is not None:
+            scheduler_output = self.wonderful_pending_spec_scheduler_output
+            self.wonderful_pending_spec_scheduler_output = None
+        elif self.scheduler.has_requests():
             scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+            if (
+                self.wonderful_two_pool_engine_split
+                and (split := scheduler_output.wonderful_two_pool_split()) is not None
+            ):
+                self.wonderful_pending_spec_scheduler_output = split.spec
+                scheduler_output = split.sprint
+                force_process_current_output = True
+        else:
+            scheduler_output = None
+
+        if scheduler_output is not None:
             with self.log_error_detail(scheduler_output):
                 exec_future = self.model_executor.execute_model(
                     scheduler_output, non_block=True
@@ -573,8 +613,14 @@ class EngineCore:
             if not deferred_scheduler_output:
                 # Add this step's future to the queue.
                 batch_queue.appendleft((future, scheduler_output, exec_future))
-                if len(batch_queue) < self.batch_queue_size and (
-                    model_executed or self.scheduler.has_requests()
+                if (
+                    not force_process_current_output
+                    and len(batch_queue) < self.batch_queue_size
+                    and (
+                        model_executed
+                        or self.scheduler.has_requests()
+                        or self.wonderful_pending_spec_scheduler_output is not None
+                    )
                 ):
                     # Don't block on next worker response unless the queue is full
                     # or there are no more requests to schedule.

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import enum
 from dataclasses import dataclass
 from functools import cached_property
 from typing import TYPE_CHECKING
@@ -25,6 +26,18 @@ else:
     PoolingParams = object
     SamplingParams = object
     Request = object
+
+
+class WonderfulExecMode(enum.IntEnum):
+    PREFILL = 0
+    SPRINT = 1
+    SPEC = 2
+
+
+@dataclass
+class WonderfulTwoPoolOutput:
+    sprint: "SchedulerOutput"
+    spec: "SchedulerOutput"
 
 
 @dataclass
@@ -243,6 +256,170 @@ class SchedulerOutput:
     # Dynamic speculative decoding: optimal K chosen by scheduler.
     # Number of spec tokens to schedule for the next step.
     num_spec_tokens_to_schedule: int = 0
+
+    # Wonderful: all scheduled requests are still in first-speakable sprint mode.
+    wonderful_sprint_batch: bool = False
+
+    # Wonderful: req_id -> execution mode for two-pool MTP dispatch.
+    wonderful_exec_modes: dict[str, WonderfulExecMode] | None = None
+
+    # Wonderful: split outputs from one scheduler step must advance the
+    # scheduler's deferred-free fence exactly once.
+    wonderful_defer_block_free_advance: bool = True
+
+    def filter_by_request_ids(
+        self,
+        req_ids: list[str],
+        *,
+        carry_step_side_effects: bool,
+        defer_block_free_advance: bool,
+    ) -> "SchedulerOutput":
+        req_id_set = set(req_ids)
+        num_scheduled_tokens = {
+            req_id: num_tokens
+            for req_id, num_tokens in self.num_scheduled_tokens.items()
+            if req_id in req_id_set
+        }
+        scheduled_spec_decode_tokens = {
+            req_id: spec_token_ids
+            for req_id, spec_token_ids in self.scheduled_spec_decode_tokens.items()
+            if req_id in req_id_set
+        }
+
+        cached = self.scheduled_cached_reqs
+        cached_indices = [
+            idx for idx, req_id in enumerate(cached.req_ids) if req_id in req_id_set
+        ]
+        cached_reqs = CachedRequestData(
+            req_ids=[cached.req_ids[idx] for idx in cached_indices],
+            resumed_req_ids={
+                req_id for req_id in cached.resumed_req_ids if req_id in req_id_set
+            },
+            new_token_ids=(
+                [cached.new_token_ids[idx] for idx in cached_indices]
+                if cached.new_token_ids
+                else []
+            ),
+            all_token_ids={
+                req_id: token_ids
+                for req_id, token_ids in cached.all_token_ids.items()
+                if req_id in req_id_set
+            },
+            new_block_ids=[cached.new_block_ids[idx] for idx in cached_indices],
+            num_computed_tokens=[
+                cached.num_computed_tokens[idx] for idx in cached_indices
+            ],
+            num_output_tokens=[cached.num_output_tokens[idx] for idx in cached_indices],
+        )
+
+        return SchedulerOutput(
+            scheduled_new_reqs=[
+                req for req in self.scheduled_new_reqs if req.req_id in req_id_set
+            ],
+            scheduled_cached_reqs=cached_reqs,
+            num_scheduled_tokens=num_scheduled_tokens,
+            total_num_scheduled_tokens=sum(num_scheduled_tokens.values()),
+            scheduled_spec_decode_tokens=scheduled_spec_decode_tokens,
+            scheduled_encoder_inputs={
+                req_id: inputs
+                for req_id, inputs in self.scheduled_encoder_inputs.items()
+                if req_id in req_id_set
+            },
+            num_common_prefix_blocks=self.num_common_prefix_blocks,
+            finished_req_ids=(
+                self.finished_req_ids if carry_step_side_effects else set()
+            ),
+            free_encoder_mm_hashes=(
+                self.free_encoder_mm_hashes if carry_step_side_effects else []
+            ),
+            preempted_req_ids=(
+                {
+                    req_id
+                    for req_id in (self.preempted_req_ids or set())
+                    if req_id in req_id_set
+                }
+                if self.preempted_req_ids is not None
+                else None
+            ),
+            has_structured_output_requests=self.has_structured_output_requests,
+            pending_structured_output_tokens=self.pending_structured_output_tokens,
+            num_invalid_spec_tokens=(
+                {
+                    req_id: num_invalid
+                    for req_id, num_invalid in self.num_invalid_spec_tokens.items()
+                    if req_id in req_id_set
+                }
+                if self.num_invalid_spec_tokens is not None
+                else None
+            ),
+            kv_connector_metadata=(
+                self.kv_connector_metadata if carry_step_side_effects else None
+            ),
+            ec_connector_metadata=(
+                self.ec_connector_metadata if carry_step_side_effects else None
+            ),
+            new_block_ids_to_zero=(
+                self.new_block_ids_to_zero if carry_step_side_effects else None
+            ),
+            num_spec_tokens_to_schedule=(
+                0 if not scheduled_spec_decode_tokens else self.num_spec_tokens_to_schedule
+            ),
+            wonderful_sprint_batch=(
+                bool(num_scheduled_tokens)
+                and self.wonderful_exec_modes is not None
+                and all(
+                    self.wonderful_exec_modes.get(req_id)
+                    in (WonderfulExecMode.PREFILL, WonderfulExecMode.SPRINT)
+                    for req_id in num_scheduled_tokens
+                )
+            ),
+            wonderful_exec_modes=(
+                {
+                    req_id: exec_mode
+                    for req_id, exec_mode in self.wonderful_exec_modes.items()
+                    if req_id in req_id_set
+                }
+                if self.wonderful_exec_modes is not None
+                else None
+            ),
+            wonderful_defer_block_free_advance=defer_block_free_advance,
+        )
+
+    def wonderful_two_pool_split(self) -> WonderfulTwoPoolOutput | None:
+        if not self.wonderful_exec_modes:
+            return None
+        if not any(
+            exec_mode is WonderfulExecMode.SPRINT
+            for exec_mode in self.wonderful_exec_modes.values()
+        ):
+            return None
+
+        sprint_req_ids = [
+            req_id
+            for req_id in self.num_scheduled_tokens
+            if self.wonderful_exec_modes.get(req_id)
+            in (WonderfulExecMode.PREFILL, WonderfulExecMode.SPRINT)
+        ]
+        spec_req_ids = [
+            req_id
+            for req_id in self.num_scheduled_tokens
+            if self.wonderful_exec_modes.get(req_id) is WonderfulExecMode.SPEC
+        ]
+        if not sprint_req_ids or not spec_req_ids:
+            return None
+
+        return WonderfulTwoPoolOutput(
+            sprint=self.filter_by_request_ids(
+                sprint_req_ids,
+                carry_step_side_effects=True,
+                defer_block_free_advance=True,
+            ),
+            spec=self.filter_by_request_ids(
+                spec_req_ids,
+                carry_step_side_effects=False,
+                defer_block_free_advance=False,
+            ),
+        )
 
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":

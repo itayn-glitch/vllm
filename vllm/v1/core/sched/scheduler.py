@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
+import os
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable
@@ -44,6 +45,7 @@ from vllm.v1.core.sched.output import (
     GrammarOutput,
     NewRequestData,
     SchedulerOutput,
+    WonderfulExecMode,
 )
 from vllm.v1.core.sched.request_queue import (
     RequestQueue,
@@ -86,6 +88,15 @@ class Scheduler(SchedulerInterface):
         self.parallel_config = vllm_config.parallel_config
         self.log_stats = log_stats
         self.observability_config = vllm_config.observability_config
+        self.wonderful_spec_delay_tokens = int(
+            os.getenv("VLLM_WONDERFUL_SPEC_DELAY_TOKENS", "0")
+        )
+        self.wonderful_two_pool_sprint_tokens = int(
+            os.getenv("VLLM_WONDERFUL_TWO_POOL_SPRINT_TOKENS", "0")
+        )
+        self.wonderful_spec_debug_zero_schedule = bool(
+            int(os.getenv("VLLM_WONDERFUL_SPEC_DEBUG_ZERO_SCHEDULE", "0"))
+        )
         self.kv_metrics_collector: KVCacheMetricsCollector | None = None
         if self.observability_config.kv_cache_metrics:
             self.kv_metrics_collector = KVCacheMetricsCollector(
@@ -327,6 +338,25 @@ class Scheduler(SchedulerInterface):
         # async KV loads). Their remaining-block reservation gates async loads.
         self._inflight_prefills: set[Request] = set()
 
+    def _within_wonderful_spec_delay(self, request: Request) -> bool:
+        return (
+            self.wonderful_spec_delay_tokens > 0
+            and request.num_output_tokens < self.wonderful_spec_delay_tokens
+        )
+
+    def _within_wonderful_sprint_pool(self, request: Request) -> bool:
+        return (
+            self.wonderful_two_pool_sprint_tokens > 0
+            and request.num_output_tokens < self.wonderful_two_pool_sprint_tokens
+        )
+
+    def _wonderful_exec_mode(self, request: Request) -> WonderfulExecMode:
+        if request.is_prefill_chunk:
+            return WonderfulExecMode.PREFILL
+        if self._within_wonderful_sprint_pool(request):
+            return WonderfulExecMode.SPRINT
+        return WonderfulExecMode.SPEC
+
     def _mamba_block_aligned_split(
         self,
         request: Request,
@@ -462,11 +492,27 @@ class Scheduler(SchedulerInterface):
                 req_index += 1
                 continue
 
-            num_new_tokens = (
-                request.num_tokens_with_spec
-                + request.num_output_placeholders
-                - request.num_computed_tokens
-            )
+            exec_mode = self._wonderful_exec_mode(request)
+            if exec_mode is WonderfulExecMode.SPRINT:
+                request.spec_token_ids = []
+                num_new_tokens = (
+                    request.num_tokens
+                    + request.num_output_placeholders
+                    - request.num_computed_tokens
+                )
+            elif self._within_wonderful_spec_delay(request):
+                request.spec_token_ids = []
+                num_new_tokens = (
+                    request.num_tokens
+                    + request.num_output_placeholders
+                    - request.num_computed_tokens
+                )
+            else:
+                num_new_tokens = (
+                    request.num_tokens_with_spec
+                    + request.num_output_placeholders
+                    - request.num_computed_tokens
+                )
             if 0 < self.scheduler_config.long_prefill_token_threshold < num_new_tokens:
                 num_new_tokens = self.scheduler_config.long_prefill_token_threshold
             num_new_tokens = min(num_new_tokens, token_budget)
@@ -804,6 +850,8 @@ class Scheduler(SchedulerInterface):
                         (self.num_spec_tokens > 0 and self.dynamic_sd_lookup is None)
                         and num_new_tokens == 1
                         and (scheduled_running_reqs and not prefill_scheduled)
+                        and not self._within_wonderful_spec_delay(request)
+                        and not self._within_wonderful_sprint_pool(request)
                     ):
                         num_new_tokens = 1 + self.num_spec_tokens
                         if (
@@ -1079,6 +1127,34 @@ class Scheduler(SchedulerInterface):
             num_spec_tokens_to_schedule = self.dynamic_sd_lookup[
                 len(num_scheduled_tokens)
             ]
+        scheduled_requests = [
+            self.requests[req_id]
+            for req_id in num_scheduled_tokens
+            if req_id in self.requests
+        ]
+        wonderful_exec_modes = {
+            request.request_id: self._wonderful_exec_mode(request)
+            for request in scheduled_requests
+        }
+        wonderful_sprint_batch = (
+            self.wonderful_two_pool_sprint_tokens > 0
+            and len(scheduled_requests) == len(num_scheduled_tokens)
+            and all(
+                wonderful_exec_modes[request.request_id] is WonderfulExecMode.SPRINT
+                for request in scheduled_requests
+            )
+        )
+        sprint_req_ids = {
+            req_id
+            for req_id, exec_mode in wonderful_exec_modes.items()
+            if exec_mode is WonderfulExecMode.SPRINT
+        }
+        if sprint_req_ids:
+            scheduled_spec_decode_tokens = {
+                req_id: spec_token_ids
+                for req_id, spec_token_ids in scheduled_spec_decode_tokens.items()
+                if req_id not in sprint_req_ids
+            }
 
         scheduler_output = SchedulerOutput(
             scheduled_new_reqs=new_reqs_data,
@@ -1097,6 +1173,8 @@ class Scheduler(SchedulerInterface):
             free_encoder_mm_hashes=self.encoder_cache_manager.get_freed_mm_hashes(),
             new_block_ids_to_zero=new_block_ids_to_zero,
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
+            wonderful_sprint_batch=wonderful_sprint_batch,
+            wonderful_exec_modes=wonderful_exec_modes,
         )
 
         # NOTE(Kuntai): this function is designed for multiple purposes:
@@ -1501,7 +1579,11 @@ class Scheduler(SchedulerInterface):
 
         # Every GPU write enqueued by this and earlier steps has completed, so it is
         # safe to return deferred-free blocks to the pool.
-        if self.defer_block_free and scheduler_output.total_num_scheduled_tokens > 0:
+        if (
+            self.defer_block_free
+            and scheduler_output.wonderful_defer_block_free_advance
+            and scheduler_output.total_num_scheduled_tokens > 0
+        ):
             self.processed_step_seq += 1
             self._drain_deferred_frees()
 
@@ -1548,6 +1630,41 @@ class Scheduler(SchedulerInterface):
         # to avoid expensive operations inside the loop.
         stopped_running_reqs: set[Request] = set()
         stopped_preempted_reqs: set[Request] = set()
+        if self.wonderful_spec_debug_zero_schedule:
+            zero_scheduled_req_ids = [
+                req_id
+                for req_id, num_tokens_scheduled in num_scheduled_tokens.items()
+                if num_tokens_scheduled <= 0
+            ]
+            if zero_scheduled_req_ids:
+                zero_request_states = []
+                for req_id in zero_scheduled_req_ids:
+                    request = self.requests.get(req_id)
+                    if request is None:
+                        zero_request_states.append({"request_id": req_id})
+                        continue
+                    zero_request_states.append(
+                        {
+                            "request_id": req_id,
+                            "status": str(request.status),
+                            "num_tokens": request.num_tokens,
+                            "num_prompt_tokens": request.num_prompt_tokens,
+                            "num_output_tokens": request.num_output_tokens,
+                            "num_computed_tokens": request.num_computed_tokens,
+                            "num_output_placeholders": request.num_output_placeholders,
+                            "spec_token_ids_len": len(request.spec_token_ids),
+                            "is_prefill_chunk": request.is_prefill_chunk,
+                        }
+                    )
+                logger.error(
+                    "Wonderful zero scheduled tokens before update: "
+                    "zero_request_states=%s scheduler_output=%s "
+                    "model_runner_req_ids=%s wonderful_sprint_batch=%s",
+                    zero_request_states,
+                    dict(num_scheduled_tokens),
+                    model_runner_output.req_ids,
+                    scheduler_output.wonderful_sprint_batch,
+                )
         for req_id, num_tokens_scheduled in num_scheduled_tokens.items():
             assert num_tokens_scheduled > 0
             if failed_kv_load_req_ids and req_id in failed_kv_load_req_ids:
@@ -1935,6 +2052,12 @@ class Scheduler(SchedulerInterface):
                 # Ignore draft tokens for prefill chunks.
                 if request.spec_token_ids:
                     request.spec_token_ids = []
+                continue
+            if self._within_wonderful_spec_delay(request):
+                request.spec_token_ids = []
+                continue
+            if self._within_wonderful_sprint_pool(request):
+                request.spec_token_ids = []
                 continue
 
             # Add newly generated spec token ids to the request.

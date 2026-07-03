@@ -28,6 +28,9 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "output_s, int group_size, float eps, float int8_min, float int8_max) -> "
       "()");
   ops.def("permute_cols(Tensor A, Tensor perm) -> Tensor");
+  ops.def(
+      "wonderful_two_pool_partition(Tensor generated_tokens, Tensor is_prefill, "
+      "int sprint_tokens) -> Tensor");
 
 #ifndef USE_ROCM
 
@@ -758,6 +761,8 @@ STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, ops) {
 STABLE_TORCH_LIBRARY_IMPL(_C, CPU, ops) {
   ops.impl("get_cuda_view_from_cpu_tensor",
            TORCH_BOX(&get_cuda_view_from_cpu_tensor));
+  ops.impl("wonderful_two_pool_partition",
+           TORCH_BOX(&wonderful_two_pool_partition));
 }
 
 STABLE_TORCH_LIBRARY_FRAGMENT(_C_cuda_utils, cuda_utils) {

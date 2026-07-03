@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from vllm.logger import init_logger
-from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.sched.output import SchedulerOutput, WonderfulExecMode
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.request import Request, RequestStatus
 
@@ -27,6 +27,7 @@ class AsyncScheduler(Scheduler):
             request = self.requests[req_id]
             if request.is_prefill_chunk:
                 continue
+            exec_mode = (scheduler_output.wonderful_exec_modes or {}).get(req_id)
 
             scheduler_output.pending_structured_output_tokens |= (
                 request.use_structured_output and request.num_output_placeholders > 0
@@ -35,13 +36,22 @@ class AsyncScheduler(Scheduler):
             # plus num_spec_tokens in this scheduling step. Diffusion has no AR
             # bonus token (num_sampled_tokens_per_step == 0) — only the canvas
             # (spec) tokens.
-            cur_num_spec_tokens = len(spec_decode_tokens.get(req_id, ()))
+            if exec_mode is WonderfulExecMode.SPRINT:
+                cur_num_spec_tokens = 0
+            else:
+                cur_num_spec_tokens = len(spec_decode_tokens.get(req_id, ()))
             request.num_output_placeholders += (
                 self.num_sampled_tokens_per_step + cur_num_spec_tokens
             )
             # Add placeholders for the new draft/spec tokens.
             # We will update the actual spec token ids in the worker process.
-            request.spec_token_ids = self._spec_token_placeholders
+            request.spec_token_ids = (
+                []
+                if exec_mode is WonderfulExecMode.SPRINT
+                or scheduler_output.wonderful_sprint_batch
+                or self._within_wonderful_spec_delay(request)
+                else self._spec_token_placeholders
+            )
 
             if self.use_v2_model_runner:
                 # Set the next step index in which this request is eligible to be
