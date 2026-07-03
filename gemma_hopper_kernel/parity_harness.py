@@ -80,10 +80,23 @@ class CaseSpec:
     kv_len: int
     num_seqs: int
     seed: int = 0
+    # Hardened-coverage knobs (P1): defaults exercise the HARD paths, so golden must
+    # be regenerated when these change. Contiguous/equal is the weak case, not default.
+    randomize_blocks: bool = True   # random physical block table (paged indirection)
+    ragged: bool = True             # per-seq seqused_k varies (ragged lengths)
+    head_dim: int = HEAD_DIM        # 512 global (M1-M5) or 256 sliding (M6)
+    window: tuple = (-1, -1)        # (-1,-1) global; (w,0) causal sliding (M6)
 
     @property
     def name(self) -> str:
-        return f"q{self.q_len}_kv{self.kv_len}_s{self.num_seqs}"
+        tag = f"q{self.q_len}_kv{self.kv_len}_s{self.num_seqs}_d{self.head_dim}"
+        if self.window != (-1, -1):
+            tag += f"_w{self.window[0]}"
+        if not self.randomize_blocks:
+            tag += "_contig"
+        if not self.ragged:
+            tag += "_equal"
+        return tag
 
 
 def default_num_seqs(q_len: int) -> int:
@@ -92,11 +105,22 @@ def default_num_seqs(q_len: int) -> int:
     return max(1, min(16, ROWS // q_len))
 
 
-def build_grid() -> list[CaseSpec]:
+def build_grid(include_sliding: bool = True) -> list[CaseSpec]:
+    """Default grid: head-512 global, randomized paged block tables + ragged lengths.
+
+    Includes a head-256 causal sliding-window case (M6) unless disabled. Milestones
+    that don't build the relevant path will simply fail its case (fail-closed) --
+    scope the grid via the CLI when validating an earlier milestone.
+    """
     cases = []
     for q in Q_LENS:
         for kv in KV_LENS:
             cases.append(CaseSpec(q_len=q, kv_len=kv, num_seqs=default_num_seqs(q)))
+    if include_sliding:
+        # M6: Gemma sliding layers are head-256, window=1024 (SLIDING_WINDOW-1), causal.
+        for kv in KV_LENS:
+            cases.append(CaseSpec(q_len=1, kv_len=kv, num_seqs=default_num_seqs(1),
+                                  head_dim=256, window=(1023, 0)))
     return cases
 
 
@@ -111,6 +135,7 @@ def gen_inputs(spec: CaseSpec, device: str = "cuda") -> dict:
     """
     g = torch.Generator(device=device).manual_seed(spec.seed)
     S, Q, KV = spec.num_seqs, spec.q_len, spec.kv_len
+    HD = spec.head_dim
 
     total_q = S * Q
     if total_q > ROWS and Q > 1:
@@ -120,15 +145,16 @@ def gen_inputs(spec: CaseSpec, device: str = "cuda") -> dict:
         )
 
     # Query: [total_q, num_q_heads, head_dim] bf16.
-    q = torch.randn(total_q, NUM_Q_HEADS, HEAD_DIM, generator=g,
+    q = torch.randn(total_q, NUM_Q_HEADS, HD, generator=g,
                     device=device, dtype=torch.bfloat16) * 0.1
 
     # Paged KV cache: [num_blocks, block_size, num_kv_heads, head_dim] fp8_e4m3.
     blocks_per_seq = (KV + BLOCK_SIZE - 1) // BLOCK_SIZE
-    num_blocks = blocks_per_seq * S + 1  # +1 padding block
-    k_bf16 = torch.randn(num_blocks, BLOCK_SIZE, NUM_KV_HEADS, HEAD_DIM,
+    # Over-allocate the pool so a randomized (non-contiguous) block table has slack.
+    num_blocks = blocks_per_seq * S * 2 + 1  # +1 padding block
+    k_bf16 = torch.randn(num_blocks, BLOCK_SIZE, NUM_KV_HEADS, HD,
                          generator=g, device=device, dtype=torch.bfloat16) * 0.1
-    v_bf16 = torch.randn(num_blocks, BLOCK_SIZE, NUM_KV_HEADS, HEAD_DIM,
+    v_bf16 = torch.randn(num_blocks, BLOCK_SIZE, NUM_KV_HEADS, HD,
                          generator=g, device=device, dtype=torch.bfloat16) * 0.1
     # Per-tensor fp8 scale (descale). Emulate a realistic scale.
     k_scale = torch.tensor(0.05, device=device, dtype=torch.float32)
@@ -136,21 +162,36 @@ def gen_inputs(spec: CaseSpec, device: str = "cuda") -> dict:
     k_cache = (k_bf16.float() / k_scale).clamp(-448, 448).to(FP8_DTYPE)
     v_cache = (v_bf16.float() / v_scale).clamp(-448, 448).to(FP8_DTYPE)
 
-    # Block table: [num_seqs, blocks_per_seq]; contiguous, distinct per seq.
-    block_table = torch.arange(S * blocks_per_seq, device=device,
-                               dtype=torch.int32).reshape(S, blocks_per_seq)
+    # Block table: [num_seqs, blocks_per_seq]. Randomized physical blocks (P1) so the
+    # kernel's paged indirection is actually exercised -- a bug that reads contiguous
+    # physical memory instead of following the block table would pass a contig table.
+    n_slots = S * blocks_per_seq
+    if spec.randomize_blocks:
+        # Distinct physical blocks (1..num_blocks-1; block 0 reserved as padding).
+        perm = torch.randperm(num_blocks - 1, generator=g, device=device)[:n_slots] + 1
+        block_table = perm.to(torch.int32).reshape(S, blocks_per_seq)
+    else:
+        block_table = (torch.arange(n_slots, device=device, dtype=torch.int32) + 1
+                       ).reshape(S, blocks_per_seq)
 
     # cu_seqlens_q: [S+1] cumulative query offsets.
     cu_seqlens_q = torch.arange(0, (S + 1) * Q, Q, device=device,
                                 dtype=torch.int32)
-    # seqused_k: [S] KV length per seq (all = KV here).
-    seqused_k = torch.full((S,), KV, device=device, dtype=torch.int32)
+    # seqused_k: [S] KV length per seq. Ragged (P1): vary per seq so segment load
+    # balance + boundary handling are tested; keep one seq at KV so max_seqlen_k is exact.
+    if spec.ragged and S > 1:
+        lengths = torch.randint(max(1, KV // 2), KV + 1, (S,), generator=g,
+                                device=device)
+        lengths[0] = KV
+        seqused_k = lengths.to(torch.int32)
+    else:
+        seqused_k = torch.full((S,), KV, device=device, dtype=torch.int32)
 
-    out = torch.empty(total_q, NUM_Q_HEADS, HEAD_DIM, device=device,
+    out = torch.empty(total_q, NUM_Q_HEADS, HD, device=device,
                       dtype=torch.bfloat16)
 
     # 3D segm partial buffers (fp32). Layout must match triton_attn.py.
-    segm_output = torch.empty(ROWS, NUM_Q_HEADS, NUM_SEGMENTS, HEAD_DIM,
+    segm_output = torch.empty(ROWS, NUM_Q_HEADS, NUM_SEGMENTS, HD,
                               device=device, dtype=torch.float32)
     segm_max = torch.empty(ROWS, NUM_Q_HEADS, NUM_SEGMENTS, device=device,
                            dtype=torch.float32)
@@ -162,8 +203,8 @@ def gen_inputs(spec: CaseSpec, device: str = "cuda") -> dict:
         q=q, k=k_cache, v=v_cache, out=out,
         cu_seqlens_q=cu_seqlens_q, max_seqlen_q=Q,
         seqused_k=seqused_k, max_seqlen_k=KV,
-        softmax_scale=1.0 / math.sqrt(HEAD_DIM),
-        causal=True, window_size=(-1, -1),
+        softmax_scale=1.0 / math.sqrt(HD),
+        causal=True, window_size=spec.window,
         block_table=block_table, softcap=SOFTCAP,
         q_descale=None,  # query is bf16 -> no q descale (FP8_PER_TENSOR)
         k_descale=k_scale.expand(descale_shape),
@@ -316,6 +357,10 @@ def cmd_golden(args):
         json.dump(manifest, f, indent=2)
     n_ok = sum(1 for s in manifest if s["status"] == "OK")
     print(f"\nGOLDEN: {n_ok}/{len(manifest)} cases OK -> {args.out}")
+    # Fail closed (P2): a milestone gate must NOT pass silently when a case errored.
+    if not manifest or n_ok != len(manifest):
+        raise SystemExit(
+            f"GOLDEN FAILED: {len(manifest) - n_ok}/{len(manifest)} cases did not pass")
 
 
 def cmd_diff(args):
@@ -333,11 +378,21 @@ def cmd_diff(args):
             torch.cuda.synchronize()
             m = compare(golden, cand)
             m["name"] = spec.name
-        except NotImplementedError as e:
-            m = dict(name=spec.name, status="STUB", note=str(e))
+        except Exception as e:  # noqa: BLE001 -- stub OR runtime error both = failure
+            m = dict(name=spec.name, allclose=False, status="ERROR", error=repr(e))
         results.append(m)
         print(json.dumps(m))
     print(json.dumps(results, indent=2))
+    # Fail closed (P2): the candidate stub / a mismatch / a missing golden must all
+    # make the process exit non-zero. A milestone gate cannot pass on the stub.
+    n_pass = sum(1 for m in results if m.get("allclose"))
+    n_total = len(results)
+    print(f"DIFF: {n_pass}/{n_total} cases within tol")
+    if n_total == 0:
+        raise SystemExit("DIFF FAILED: no golden cases found to diff against")
+    if n_pass != n_total:
+        raise SystemExit(
+            f"DIFF FAILED: {n_total - n_pass}/{n_total} cases mismatched/errored/stubbed")
 
 
 def main():
