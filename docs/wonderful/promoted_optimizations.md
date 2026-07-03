@@ -49,7 +49,7 @@ Serving shape used for the promoted endpoint:
 | Grouped q_len==1 sliding decode | Promoted with guard | Enabled only for batches `>=15` via `VLLM_GEMMA4_GROUPED_DECODE_MIN_BATCH=15`. |
 | Decode route counters / harness | Included | Useful for proving 2D/3D/grouped route coverage during future runs. |
 | Epicurus grouped global decode | Integrated experimental | Default off behind `VLLM_USE_GEMMA4_GROUPED_GLOBAL_DECODE_SPECIALIZATION=1`; direct kernel wins did not improve c1-c8 TTFS. |
-| MTP4 small-q 3D verifier | Promoted default-off c1-c8 candidate | `rows80`, `segments=16` covers c1-c16 mechanically. Fresh post-commit c1-c8 improves over grouped-only; c16 is not a stable headline yet. |
+| MTP4 small-q 3D verifier | Promoted default-off c1-c16 candidate | `rows80`, `segments=16` covers c1-c16 mechanically. Fresh post-commit c1-c8 improves over grouped-only; Copernicus-shaped c16 reproduces. Heavier c16 stress rows still vary. |
 
 ## Benchmark Gate
 
@@ -140,10 +140,30 @@ Delta against the original grouped-only promoted baseline:
 | 4 | 236ms | 149ms | -87ms |
 | 8 | 264ms | 172ms | -92ms |
 
-Interpretation: `e6dc34d` is the stronger c1-c8 candidate than grouped-only.
-Do not use the post-commit c16 row as the headline c16 claim; it regressed
-relative to the earlier Copernicus c16 artifact and the benchmark warned the
-threaded client may be capping throughput at that rung.
+Interpretation: `e6dc34d` is stronger than grouped-only. The 80-request c16 row
+is a heavier stress row with a different seed, not a direct replacement for the
+Copernicus c16 artifact.
+
+Copernicus-shape c16 isolation, same c1/c16 rungs, `45` requests/rung, seed
+`28083388`:
+
+| Variant | c1 TTFS p50/p95 | c16 TTFS p50/p95 | Failures |
+| --- | ---: | ---: | ---: |
+| Copernicus artifact | 136/231ms | 177/274ms | 0/45 |
+| Repro with sprint/warmup envs | 137/208ms | 191/252ms | 0/45 |
+| Repro without stale two-pool envs | 130/197ms | 173/278ms | 0/45 |
+
+Isolation artifacts:
+
+- With sprint/warmup envs:
+  `/opt/dlami/nvme/gbench/repro-copernicus-c1c16-g3-054755/repro_copernicus_shape_c1_c16_20260703T055241Z.json`
+- Without stale two-pool envs:
+  `/opt/dlami/nvme/gbench/repro-notwopool-c1c16-g4-055354/repro_notwopool_shape_c1_c16_20260703T055849Z.json`
+
+Conclusion: `e6dc34d` is not broken for c16 on the Copernicus benchmark shape.
+The stale two-pool sprint/warmup envs are not required; the no-two-pool control
+was slightly better at c16 p50. Treat 80/125-request c16 rows as separate stress
+rows.
 
 Promotion lock:
 
