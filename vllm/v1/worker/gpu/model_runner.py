@@ -19,6 +19,7 @@ instead of embedding feature-specific logic directly.
 
 import functools
 import gc
+import os
 import time
 from copy import deepcopy
 from typing import Any, NamedTuple
@@ -109,6 +110,13 @@ from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.gpu.spec_decode.utils import DraftTokensHandler
+from vllm.v1.worker.gpu.spec_timing import (
+    wonderful_cuda_profile_q5_steps,
+    wonderful_nvtx_target_forward_enabled,
+    wonderful_nvtx_target_forward_sync_enabled,
+    wonderful_spec_timing_enabled,
+    wonderful_spec_timing_log_every,
+)
 from vllm.v1.worker.gpu.states import RequestState
 from vllm.v1.worker.gpu.structured_outputs import StructuredOutputsWorker
 from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
@@ -189,6 +197,23 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.speculator = None
         self.use_aux_hidden_state_outputs = False
         self.num_speculative_steps = vllm_config.num_speculative_tokens
+        self.wonderful_spec_delay_tokens = int(
+            os.getenv("VLLM_WONDERFUL_SPEC_DELAY_TOKENS", "0")
+        )
+        self.wonderful_lazy_propose = bool(
+            int(os.getenv("VLLM_WONDERFUL_SPEC_LAZY_PROPOSE", "0"))
+        )
+        self.wonderful_spec_timing = wonderful_spec_timing_enabled()
+        self.wonderful_spec_timing_log_every = wonderful_spec_timing_log_every()
+        self.wonderful_spec_timing_step = 0
+        self.wonderful_cuda_profile_q5_steps = wonderful_cuda_profile_q5_steps()
+        self.wonderful_cuda_profile_q5_count = 0
+        self.wonderful_nvtx_target_forward = (
+            wonderful_nvtx_target_forward_enabled()
+        )
+        self.wonderful_nvtx_target_forward_sync = (
+            wonderful_nvtx_target_forward_sync_enabled()
+        )
         if self.speculative_config is not None:
             if self.is_last_pp_rank:
                 self.speculator = init_speculator(self.vllm_config, self.device)
@@ -204,6 +229,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # Draft tokens propagation - for spec-dec + struct outputs.
         self.draft_tokens_handler = DraftTokensHandler(self.device)
+        self.pending_spec_proposal: PendingSpecProposal | None = None
 
         # Pooling models.
         self.is_pooling_model = self.model_config.runner_type == "pooling"
@@ -1044,6 +1070,36 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         return block_tables, slot_mappings
 
+    def _wonderful_timing_start(self) -> float | None:
+        if not self.wonderful_spec_timing:
+            return None
+        return time.perf_counter()
+
+    def _wonderful_timing_log(
+        self, stage: str, started_at: float | None, **fields: object
+    ) -> None:
+        if started_at is None:
+            return
+        self.wonderful_spec_timing_step += 1
+        if self.wonderful_spec_timing_step % self.wonderful_spec_timing_log_every != 0:
+            return
+        elapsed_ms = (time.perf_counter() - started_at) * 1000.0
+        field_text = " ".join(f"{key}={value}" for key, value in fields.items())
+        logger.info(
+            "WONDERFUL_SPEC_TIMING stage=%s elapsed_ms=%.3f %s",
+            stage,
+            elapsed_ms,
+            field_text,
+        )
+
+    def _wonderful_timing_sync_log(
+        self, stage: str, started_at: float | None, **fields: object
+    ) -> None:
+        if started_at is None:
+            return
+        torch.accelerator.synchronize()
+        self._wonderful_timing_log(stage, started_at, **fields)
+
     def sample(
         self,
         hidden_states: torch.Tensor,
@@ -1051,7 +1107,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         grammar_output: GrammarOutput | None,
     ) -> tuple[SamplerOutput, torch.Tensor, torch.Tensor]:
         sample_hidden_states = hidden_states[input_batch.logits_indices]
+        timing_start = self._wonderful_timing_start()
         logits = self.model.compute_logits(sample_hidden_states)
+        self._wonderful_timing_sync_log(
+            "sample_compute_logits",
+            timing_start,
+            num_reqs=input_batch.num_reqs,
+            num_logits=sample_hidden_states.shape[0],
+            num_draft_tokens=input_batch.num_draft_tokens,
+        )
         if grammar_output is not None:
             # Apply grammar bitmask to the logits in-place.
             assert self.structured_outputs_worker is not None
@@ -1062,9 +1126,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 grammar_output.grammar_bitmask,
             )
 
+        timing_start = self._wonderful_timing_start()
         if input_batch.num_draft_tokens == 0 or self.rejection_sampler is None:
             assert self.sampler is not None
             sampler_output = self.sampler(logits, input_batch)
+            sampler_stage = "sample_sampler"
         else:
             # Rejection sampling for spec decoding.
             assert self.rejection_sampler is not None
@@ -1075,6 +1141,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 # Draft logits are needed for probabilistic rejection sampling.
                 self.speculator.draft_logits,
             )
+            sampler_stage = "sample_rejection_sampler"
+        self._wonderful_timing_sync_log(
+            sampler_stage,
+            timing_start,
+            num_reqs=input_batch.num_reqs,
+            num_draft_tokens=input_batch.num_draft_tokens,
+        )
 
         return sampler_output, sampler_output.num_sampled, sampler_output.num_rejected
 
@@ -1109,6 +1182,48 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             idx_mapping, num_sampled, self.req_states.num_computed_tokens.gpu
         )
 
+    def _run_pending_spec_proposal(self) -> None:
+        pending = self.pending_spec_proposal
+        if pending is None:
+            return
+        self.pending_spec_proposal = None
+        assert self.speculator is not None
+        assert self.sampler is not None
+
+        timing_start = self._wonderful_timing_start()
+        draft_tokens = self.speculator.propose(
+            pending.input_batch,
+            pending.attn_metadata,
+            pending.slot_mappings_by_layer,
+            pending.spec_hidden_states,
+            pending.aux_hidden_states,
+            pending.num_sampled,
+            pending.num_rejected,
+            self.req_states.last_sampled_tokens,
+            self.req_states.next_prefill_tokens,
+            self.sampler.sampling_states.temperature.gpu,
+            self.sampler.sampling_states.seeds.gpu,
+            mm_inputs=pending.mm_inputs,
+        )
+        self._wonderful_timing_sync_log(
+            "pending_spec_proposal",
+            timing_start,
+            num_reqs=pending.input_batch.num_reqs,
+            skip_delayed=int(pending.skip_spec_delay.sum()),
+        )
+        self.req_states.draft_tokens[pending.input_batch.idx_mapping] = draft_tokens
+        num_draft_tokens_per_req = None
+        if pending.skip_spec_delay.any():
+            num_draft_tokens_per_req = [
+                0 if delayed else draft_tokens.shape[1]
+                for delayed in pending.skip_spec_delay.tolist()
+            ]
+        self.draft_tokens_handler.set_draft_tokens(
+            pending.input_batch,
+            draft_tokens,
+            num_draft_tokens_per_req,
+        )
+
     @torch.inference_mode()
     def execute_model(
         self,
@@ -1118,6 +1233,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         skip_attn_for_dummy_run: bool = False,
         is_profile: bool = False,
     ) -> ModelRunnerOutput | IntermediateTensors | None:
+        self._run_pending_spec_proposal()
         if not dummy_run:
             # Update the request states.
             self.update_pp_decode_requests()
@@ -1170,6 +1286,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if not dummy_run:
             # Common case.
             # Prepare all the inputs and copy to the input buffers.
+            timing_start = self._wonderful_timing_start()
             input_batch = self.prepare_inputs(scheduler_output, batch_desc)
             block_tables, slot_mappings = self.prepare_attn(input_batch)
             # Mamba "align" pre-copy: migrate recurrent state across block
@@ -1181,6 +1298,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 block_tables,
                 self.kv_cache_config,
                 self.req_states.num_computed_tokens.gpu,
+            )
+            self._wonderful_timing_log(
+                "execute_prepare_inputs_attn",
+                timing_start,
+                num_reqs=input_batch.num_reqs,
+                num_tokens=input_batch.num_tokens,
+                num_draft_tokens=input_batch.num_draft_tokens,
+                cg_mode=batch_desc.cg_mode.name,
             )
 
             if self.lora_config:
@@ -1283,44 +1408,85 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.eplb.prepare_forward(self.model_config, input_batch.num_tokens)
 
         # Run model.
-        if batch_desc.cg_mode == CUDAGraphMode.FULL:
-            # Use explicit cudagraph replay for FULL mode.
-            # NOTE(woosuk): Here, we don't need to pass the input tensors,
-            # because they are already copied to the CUDA graph input buffers.
-            assert self.cudagraph_manager is not None
-            self.kv_connector.pre_forward(scheduler_output)
-            model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
-        else:
-            # For piecewise and eager mode, just call model().
-            batch_descriptor = BatchDescriptor(
-                num_tokens=input_batch.num_tokens_after_padding,
-                has_lora=self.lora_config is not None,
-                num_active_loras=batch_desc.num_active_loras,
+        timing_start = self._wonderful_timing_start()
+        cuda_profile_q5 = (
+            not dummy_run
+            and self.wonderful_cuda_profile_q5_count
+            < self.wonderful_cuda_profile_q5_steps
+            and input_batch.num_draft_tokens > 0
+        )
+        if cuda_profile_q5:
+            torch.cuda.cudart().cudaProfilerStart()
+        nvtx_target_forward = (
+            not dummy_run and self.wonderful_nvtx_target_forward
+        )
+        if nvtx_target_forward:
+            torch.cuda.nvtx.range_push(
+                "wonderful_target_forward "
+                f"num_reqs={input_batch.num_reqs} "
+                f"num_tokens={input_batch.num_tokens} "
+                f"num_padded_tokens={input_batch.num_tokens_after_padding} "
+                f"num_draft_tokens={input_batch.num_draft_tokens} "
+                f"cg_mode={batch_desc.cg_mode.name}"
             )
-
-            with set_forward_context(
-                attn_metadata,
-                self.vllm_config,
-                num_tokens=input_batch.num_tokens_after_padding,
-                cudagraph_runtime_mode=batch_desc.cg_mode,
-                num_tokens_across_dp=num_tokens_across_dp,
-                batch_descriptor=batch_descriptor,
-                slot_mapping=slot_mappings_by_layer,
-                skip_compiled=skip_compiled,
-                is_padding=input_batch.is_padding,
-            ):
+        try:
+            if batch_desc.cg_mode == CUDAGraphMode.FULL:
+                # Use explicit cudagraph replay for FULL mode.
+                # NOTE(woosuk): Here, we don't need to pass the input tensors,
+                # because they are already copied to the CUDA graph input buffers.
+                assert self.cudagraph_manager is not None
                 self.kv_connector.pre_forward(scheduler_output)
-                if batch_desc.cg_mode == CUDAGraphMode.PIECEWISE:
-                    # Run the PIECEWISE graph (compiled PW cudagraph or breakable
-                    # cudagraph, chosen inside run_pw_graph). cg_mode is only
-                    # PIECEWISE after the cudagraph manager exists.
-                    assert self.cudagraph_manager is not None
-                    model_output = self.cudagraph_manager.run_pw_graph(
-                        self.model, model_inputs
-                    )
-                else:
-                    # Eager (NONE): call the raw model directly.
-                    model_output = self.model(**model_inputs)
+                model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
+            else:
+                # For piecewise and eager mode, just call model().
+                batch_descriptor = BatchDescriptor(
+                    num_tokens=input_batch.num_tokens_after_padding,
+                    has_lora=self.lora_config is not None,
+                    num_active_loras=batch_desc.num_active_loras,
+                )
+
+                with set_forward_context(
+                    attn_metadata,
+                    self.vllm_config,
+                    num_tokens=input_batch.num_tokens_after_padding,
+                    cudagraph_runtime_mode=batch_desc.cg_mode,
+                    num_tokens_across_dp=num_tokens_across_dp,
+                    batch_descriptor=batch_descriptor,
+                    slot_mapping=slot_mappings_by_layer,
+                    skip_compiled=skip_compiled,
+                    is_padding=input_batch.is_padding,
+                ):
+                    self.kv_connector.pre_forward(scheduler_output)
+                    if batch_desc.cg_mode == CUDAGraphMode.PIECEWISE:
+                        # Run the PIECEWISE graph (compiled PW cudagraph or breakable
+                        # cudagraph, chosen inside run_pw_graph). cg_mode is only
+                        # PIECEWISE after the cudagraph manager exists.
+                        assert self.cudagraph_manager is not None
+                        model_output = self.cudagraph_manager.run_pw_graph(
+                            self.model, model_inputs
+                        )
+                    else:
+                        # Eager (NONE): call the raw model directly.
+                        model_output = self.model(**model_inputs)
+        finally:
+            if nvtx_target_forward:
+                if self.wonderful_nvtx_target_forward_sync:
+                    torch.cuda.synchronize()
+                torch.cuda.nvtx.range_pop()
+        if cuda_profile_q5:
+            torch.cuda.synchronize()
+            torch.cuda.cudart().cudaProfilerStop()
+            self.wonderful_cuda_profile_q5_count += 1
+        if not dummy_run:
+            self._wonderful_timing_sync_log(
+                "execute_target_forward",
+                timing_start,
+                num_reqs=input_batch.num_reqs,
+                num_tokens=input_batch.num_tokens,
+                num_padded_tokens=input_batch.num_tokens_after_padding,
+                num_draft_tokens=input_batch.num_draft_tokens,
+                cg_mode=batch_desc.cg_mode.name,
+            )
 
         if self.is_last_pp_rank:
             if self.use_aux_hidden_state_outputs:
@@ -1345,6 +1511,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             hidden_states=hidden_states,
             aux_hidden_states=aux_hidden_states,
             finished_req_ids=finished_req_ids,
+            wonderful_sprint_batch=bool(
+                getattr(scheduler_output, "wonderful_sprint_batch", False)
+            ),
         )
 
         if not self.is_last_pp_rank:
@@ -1367,6 +1536,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         hidden_states = self.execute_model_state.hidden_states
         aux_hidden_states = self.execute_model_state.aux_hidden_states
         finished_req_ids = self.execute_model_state.finished_req_ids
+        wonderful_sprint_batch = self.execute_model_state.wonderful_sprint_batch
         self.execute_model_state = None
 
         if not self.is_last_pp_rank:
@@ -1402,6 +1572,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
         assert self.prompt_logprobs_worker is not None
+        timing_start = self._wonderful_timing_start()
         prompt_logprobs_dict = self.prompt_logprobs_worker.compute_prompt_logprobs(
             self.model.compute_logits,
             hidden_states,
@@ -1410,8 +1581,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.req_states.num_computed_tokens.gpu,
             self.req_states.prompt_len.np,
         )
+        self._wonderful_timing_sync_log(
+            "sample_prompt_logprobs",
+            timing_start,
+            num_reqs=input_batch.num_reqs,
+            num_draft_tokens=input_batch.num_draft_tokens,
+        )
 
         # Prepare the model runner output.
+        timing_start = self._wonderful_timing_start()
         model_runner_output = ModelRunnerOutput(
             req_ids=input_batch.req_ids,
             # NOTE(woosuk): req_id_to_index is unused in this model runner.
@@ -1427,6 +1605,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_sampled_tokens=num_sampled,
             main_stream=self.main_stream,
             copy_stream=self.output_copy_stream,
+        )
+        self._wonderful_timing_log(
+            "sample_async_output",
+            timing_start,
+            num_reqs=input_batch.num_reqs,
+            num_draft_tokens=input_batch.num_draft_tokens,
         )
 
         mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None
@@ -1444,6 +1628,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # ensuring that `copy_event` is recorded before calling postprocess.
         # This sequencing may slightly reduce latency as async D2H copy does not
         # need to wait for the postprocess to finish.
+        timing_start = self._wonderful_timing_start()
         self.postprocess_sampled(
             input_batch.idx_mapping,
             sampler_output.sampled_token_ids,
@@ -1451,8 +1636,57 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_rejected,
             input_batch.query_start_loc,
         )
+        self._wonderful_timing_sync_log(
+            "sample_postprocess",
+            timing_start,
+            num_reqs=input_batch.num_reqs,
+            num_draft_tokens=input_batch.num_draft_tokens,
+        )
 
-        if self.speculator is not None:
+        draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
+        generated_tokens_before = (
+            input_batch.num_computed_tokens_np
+            - self.req_states.prompt_len.np[input_batch.idx_mapping_np]
+        )
+        if self.wonderful_spec_delay_tokens > 0:
+            skip_spec_delay = (
+                generated_tokens_before < self.wonderful_spec_delay_tokens
+            )
+        else:
+            skip_spec_delay = np.zeros(input_batch.num_reqs, dtype=np.bool_)
+        if wonderful_sprint_batch:
+            skip_spec_delay = np.ones(input_batch.num_reqs, dtype=np.bool_)
+        all_delayed = bool(skip_spec_delay.all())
+        num_draft_tokens_per_req = None
+
+        if (
+            self.speculator is not None
+            and not all_delayed
+            and self.wonderful_lazy_propose
+        ):
+            timing_start = self._wonderful_timing_start()
+            spec_hidden_states = hidden_states
+            if hasattr(self.model, "get_mtp_target_hidden_states"):
+                pre_hc_hidden_states = self.model.get_mtp_target_hidden_states()
+                spec_hidden_states = pre_hc_hidden_states[: hidden_states.shape[0]]  # type: ignore[union-attr]
+            self.pending_spec_proposal = PendingSpecProposal(
+                input_batch=input_batch,
+                attn_metadata=attn_metadata,
+                slot_mappings_by_layer=slot_mappings_by_layer,
+                spec_hidden_states=spec_hidden_states,
+                aux_hidden_states=aux_hidden_states,
+                num_sampled=num_sampled,
+                num_rejected=num_rejected,
+                mm_inputs=mm_inputs,
+                skip_spec_delay=skip_spec_delay,
+            )
+            self._wonderful_timing_log(
+                "sample_lazy_proposal_enqueue",
+                timing_start,
+                num_reqs=input_batch.num_reqs,
+                skip_delayed=int(skip_spec_delay.sum()),
+            )
+        elif self.speculator is not None and not all_delayed:
             assert self.sampler is not None
             # Let the target override the hidden state fed to the drafter
             # (e.g. DeepSeek V4 MTP needs the pre-hc_head residual). The
@@ -1462,6 +1696,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if hasattr(self.model, "get_mtp_target_hidden_states"):
                 pre_hc_hidden_states = self.model.get_mtp_target_hidden_states()
                 spec_hidden_states = pre_hc_hidden_states[: hidden_states.shape[0]]  # type: ignore[union-attr]
+            timing_start = self._wonderful_timing_start()
             draft_tokens = self.speculator.propose(
                 input_batch,
                 attn_metadata,
@@ -1476,14 +1711,28 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.sampler.sampling_states.seeds.gpu,
                 mm_inputs=mm_inputs,
             )
+            self._wonderful_timing_sync_log(
+                "sample_direct_spec_proposal",
+                timing_start,
+                num_reqs=input_batch.num_reqs,
+                skip_delayed=int(skip_spec_delay.sum()),
+            )
             self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
+            if skip_spec_delay.any():
+                num_draft_tokens_per_req = [
+                    0 if delayed else draft_tokens.shape[1]
+                    for delayed in skip_spec_delay.tolist()
+                ]
+        elif all_delayed:
+            draft_tokens = draft_tokens[:, :0]
 
-        if self.num_speculative_steps > 0:
+        if self.num_speculative_steps > 0 and self.pending_spec_proposal is None:
             # Spec-decode and diffusion LLMs both use draft tokens but the latter does
             # not have a speculator (i.e. self.speculator is None)
             self.draft_tokens_handler.set_draft_tokens(
                 input_batch,
-                self.req_states.draft_tokens[input_batch.idx_mapping],
+                draft_tokens,
+                num_draft_tokens_per_req,
             )
 
         # Post-step KV connector related operations.
@@ -1493,6 +1742,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         return async_output
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
+        self._run_pending_spec_proposal()
         return self.draft_tokens_handler.get_draft_tokens()
 
     @torch.inference_mode()
@@ -1601,3 +1851,16 @@ class ExecuteModelState(NamedTuple):
     hidden_states: torch.Tensor | None
     aux_hidden_states: list[torch.Tensor] | None
     finished_req_ids: set[str]
+    wonderful_sprint_batch: bool
+
+
+class PendingSpecProposal(NamedTuple):
+    input_batch: InputBatch
+    attn_metadata: dict[str, Any] | None
+    slot_mappings_by_layer: dict[str, torch.Tensor] | None
+    spec_hidden_states: torch.Tensor | None
+    aux_hidden_states: list[torch.Tensor] | None
+    num_sampled: torch.Tensor
+    num_rejected: torch.Tensor
+    mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None
+    skip_spec_delay: np.ndarray

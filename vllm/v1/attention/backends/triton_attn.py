@@ -46,7 +46,13 @@ from vllm.v1.attention.ops.triton_gemma4_sliding_prefill_attention import (
 from vllm.v1.attention.ops.triton_gemma4_grouped_decode_attention import (
     gemma4_grouped_sliding_decode_attention,
 )
-from vllm.v1.attention.ops.triton_unified_attention import unified_attention
+from vllm.v1.attention.ops.triton_gemma4_grouped_global_attention import (
+    gemma4_grouped_global_decode_attention,
+)
+from vllm.v1.attention.ops.triton_unified_attention import (
+    can_use_small_q_3d_verifier,
+    unified_attention,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVQuantMode,
@@ -159,10 +165,16 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
             envs.VLLM_WONDERFUL_TRITON_ATTN_DECODE_SEGMENTS
             or NUM_PAR_SOFTMAX_SEGMENTS
         )
+        softmax_segm_rows = self.seq_threshold_3D
+        if envs.VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D:
+            softmax_segm_rows = max(
+                softmax_segm_rows,
+                envs.VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D_ROWS,
+            )
         headdim_padded = next_power_of_2(self.headdim)
         self.softmax_segm_output = torch.empty(
             (
-                self.seq_threshold_3D,
+                softmax_segm_rows,
                 self.num_heads_q,
                 self.num_par_softmax_segments,
                 headdim_padded,
@@ -171,12 +183,12 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
             device=device,
         )
         self.softmax_segm_max = torch.empty(
-            (self.seq_threshold_3D, self.num_heads_q, self.num_par_softmax_segments),
+            (softmax_segm_rows, self.num_heads_q, self.num_par_softmax_segments),
             dtype=torch.float32,
             device=device,
         )
         self.softmax_segm_expsum = torch.empty(
-            (self.seq_threshold_3D, self.num_heads_q, self.num_par_softmax_segments),
+            (softmax_segm_rows, self.num_heads_q, self.num_par_softmax_segments),
             dtype=torch.float32,
             device=device,
         )
@@ -550,6 +562,9 @@ class TritonAttentionImpl(AttentionImpl):
         self.use_gemma4_grouped_decode_specialization = (
             envs.VLLM_USE_GEMMA4_GROUPED_DECODE_SPECIALIZATION
         )
+        self.use_gemma4_grouped_global_decode_specialization = (
+            envs.VLLM_USE_GEMMA4_GROUPED_GLOBAL_DECODE_SPECIALIZATION
+        )
         self._sliding_prefill_attempts = 0
         self._sliding_prefill_hits = 0
         self._sliding_prefill_misses: dict[str, int] = {}
@@ -560,6 +575,12 @@ class TritonAttentionImpl(AttentionImpl):
         self._grouped_decode_attempts = 0
         self._grouped_decode_hits = 0
         self._grouped_decode_first_hit_logged = False
+        self._grouped_global_decode_attempts = 0
+        self._grouped_global_decode_hits = 0
+        self._grouped_global_decode_first_hit_logged = False
+        self._grouped_global_decode_min_kv_len = max(
+            0, envs.VLLM_GEMMA4_GROUPED_GLOBAL_DECODE_MIN_KV_LEN
+        )
         self._grouped_decode_log_interval = max(
             0, envs.VLLM_GEMMA4_GROUPED_DECODE_LOG_INTERVAL
         )
@@ -685,6 +706,52 @@ class TritonAttentionImpl(AttentionImpl):
         mm_prefix_range_tensor = attn_metadata.mm_prefix_range_tensor
 
         if (
+            self.use_gemma4_grouped_global_decode_specialization
+            and self.attn_type == AttentionType.DECODER
+            and max_seqlen_q == 1
+            and max_seqlen_k >= self._grouped_global_decode_min_kv_len
+            and self.sliding_window == (-1, -1)
+            and attn_metadata.causal is True
+            and not self._is_per_token_head_quant
+        ):
+            q_view = query[:num_actual_tokens]
+            out_view = output[:num_actual_tokens]
+            q_descale_arg = layer._q_scale_float if q_descale is not None else None
+            k_descale_arg = layer._k_scale_float if k_descale is not None else None
+            v_descale_arg = layer._v_scale_float if v_descale is not None else None
+            grouped_global_hit = gemma4_grouped_global_decode_attention(
+                q=q_view,
+                k=key_cache,
+                v=value_cache,
+                out=out_view,
+                cu_seqlens_q=cu_seqlens_q,
+                seqused_k=seqused_k,
+                max_seqlen_k=max_seqlen_k,
+                block_table=block_table,
+                q_descale=q_descale_arg,
+                k_descale=k_descale_arg,
+                v_descale=v_descale_arg,
+                kv_quant_mode=self._kv_quant_mode,
+                softmax_scale=self.scale,
+                window_size=self.sliding_window,
+                softcap=self.logits_soft_cap,
+                output_scale=output_scale,
+                qq_bias=None,
+                sinks=self.sinks,
+                mm_prefix_range=mm_prefix_range_tensor,
+                chunk_lookback=self.chunk_lookback,
+                num_par_softmax_segments=num_par_softmax_segments,
+                softmax_segm_output=softmax_segm_output,
+                softmax_segm_max=softmax_segm_max,
+                softmax_segm_expsum=softmax_segm_expsum,
+            )
+            self._record_grouped_global_decode_result(
+                grouped_global_hit, max_seqlen_q, max_seqlen_k
+            )
+            if grouped_global_hit:
+                return output
+
+        if (
             self.use_gemma4_grouped_decode_specialization
             and self.attn_type == AttentionType.DECODER
             and max_seqlen_q == 1
@@ -766,6 +833,7 @@ class TritonAttentionImpl(AttentionImpl):
         if self._decode_route_log_interval:
             self._record_unified_attention_route(
                 max_seqlen_q=max_seqlen_q,
+                num_query_tokens=num_actual_tokens,
                 num_seqs=seqused_k.shape[0],
                 seq_threshold_3D=seq_threshold_3D,
                 num_par_softmax_segments=num_par_softmax_segments,
@@ -815,6 +883,7 @@ class TritonAttentionImpl(AttentionImpl):
     def _record_unified_attention_route(
         self,
         max_seqlen_q: int,
+        num_query_tokens: int,
         num_seqs: int,
         seq_threshold_3D: int | None,
         num_par_softmax_segments: int | None,
@@ -823,7 +892,16 @@ class TritonAttentionImpl(AttentionImpl):
         softmax_segm_expsum: torch.Tensor | None,
     ) -> None:
         self._decode_route_attempts += 1
-        if max_seqlen_q != 1:
+        softmax_segm_rows = (
+            None if softmax_segm_output is None else softmax_segm_output.shape[0]
+        )
+        small_q_3d = can_use_small_q_3d_verifier(
+            enabled=envs.VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D,
+            max_seqlen_q=max_seqlen_q,
+            num_query_tokens=num_query_tokens,
+            softmax_segm_rows=softmax_segm_rows,
+        )
+        if max_seqlen_q != 1 and not small_q_3d:
             self._decode_route_non_decode += 1
         else:
             use_3d = not (
@@ -832,7 +910,8 @@ class TritonAttentionImpl(AttentionImpl):
                 or softmax_segm_output is None
                 or softmax_segm_max is None
                 or softmax_segm_expsum is None
-                or num_seqs > seq_threshold_3D
+                or (max_seqlen_q > 1 and not small_q_3d)
+                or (num_seqs > seq_threshold_3D and not small_q_3d)
                 or envs.VLLM_BATCH_INVARIANT
             )
             if use_3d:
@@ -886,6 +965,36 @@ class TritonAttentionImpl(AttentionImpl):
             self._grouped_decode_attempts,
             self._grouped_decode_hits,
             self._grouped_decode_attempts - self._grouped_decode_hits,
+        )
+
+    def _record_grouped_global_decode_result(
+        self,
+        hit: bool,
+        max_seqlen_q: int,
+        max_seqlen_k: int,
+    ) -> None:
+        self._grouped_global_decode_attempts += 1
+        if hit:
+            self._grouped_global_decode_hits += 1
+            if not self._grouped_global_decode_first_hit_logged:
+                self._grouped_global_decode_first_hit_logged = True
+                logger.info(
+                    "Gemma4 grouped global decode specialization first hit: "
+                    "q_len=%d kv_len=%d",
+                    max_seqlen_q,
+                    max_seqlen_k,
+                )
+
+        interval = self._grouped_decode_log_interval
+        if interval == 0 or self._grouped_global_decode_attempts % interval != 0:
+            return
+
+        logger.info(
+            "Gemma4 grouped global decode specialization stats: attempts=%d "
+            "hits=%d misses=%d",
+            self._grouped_global_decode_attempts,
+            self._grouped_global_decode_hits,
+            self._grouped_global_decode_attempts - self._grouped_global_decode_hits,
         )
 
     def _record_sliding_prefill_result(

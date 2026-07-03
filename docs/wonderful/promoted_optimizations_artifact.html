@@ -1,0 +1,716 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Gemma4 Promoted Latency Optimizations</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --bg: #f7f8fb;
+      --panel: #ffffff;
+      --ink: #16181d;
+      --muted: #5f6673;
+      --line: #dfe3ea;
+      --accent: #0b6bcb;
+      --accent-soft: #e8f2ff;
+      --code-bg: #101722;
+      --code-ink: #e8edf5;
+      --ok: #126b42;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font: 15px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+
+    main {
+      width: min(1120px, calc(100vw - 40px));
+      margin: 32px auto 56px;
+    }
+
+    header {
+      margin-bottom: 24px;
+    }
+
+    h1 {
+      margin: 0 0 8px;
+      font-size: 34px;
+      line-height: 1.1;
+      letter-spacing: 0;
+    }
+
+    .subtitle {
+      color: var(--muted);
+      font-size: 16px;
+      max-width: 850px;
+    }
+
+    section {
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 22px;
+      margin: 16px 0;
+    }
+
+    h2 {
+      margin: 0 0 12px;
+      font-size: 21px;
+      letter-spacing: 0;
+    }
+
+    h3 {
+      margin: 18px 0 8px;
+      font-size: 16px;
+      letter-spacing: 0;
+    }
+
+    p {
+      margin: 8px 0;
+    }
+
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+    }
+
+    .stat {
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 14px;
+      background: #fbfcfe;
+    }
+
+    .stat strong {
+      display: block;
+      font-size: 23px;
+      line-height: 1.2;
+    }
+
+    .stat span {
+      color: var(--muted);
+      font-size: 13px;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin-top: 10px;
+      overflow: hidden;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+    }
+
+    th,
+    td {
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--line);
+      text-align: left;
+      vertical-align: top;
+    }
+
+    th {
+      background: #f0f3f8;
+      font-weight: 650;
+    }
+
+    tr:last-child td {
+      border-bottom: 0;
+    }
+
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.92em;
+    }
+
+    pre {
+      margin: 10px 0 0;
+      padding: 14px;
+      overflow: auto;
+      color: var(--code-ink);
+      background: var(--code-bg);
+      border-radius: 8px;
+      line-height: 1.45;
+    }
+
+    .pill {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      color: var(--ok);
+      background: #e8f7ef;
+      font-size: 12px;
+      font-weight: 650;
+      vertical-align: middle;
+    }
+
+    .math {
+      border-left: 4px solid var(--accent);
+      background: var(--accent-soft);
+      padding: 12px 14px;
+      border-radius: 6px;
+      margin-top: 10px;
+    }
+
+    .opt {
+      border-top: 1px solid var(--line);
+      padding-top: 18px;
+      margin-top: 18px;
+    }
+
+    .opt:first-of-type {
+      border-top: 0;
+      padding-top: 0;
+      margin-top: 0;
+    }
+
+    .code-caption {
+      color: var(--muted);
+      font-size: 13px;
+      margin: 12px 0 0;
+    }
+
+    .explain {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+      margin-top: 10px;
+    }
+
+    .explain > div {
+      border: 1px solid var(--line);
+      background: #fbfcfe;
+      border-radius: 8px;
+      padding: 12px;
+    }
+
+    .small {
+      color: var(--muted);
+      font-size: 13px;
+    }
+
+    @media (max-width: 820px) {
+      main {
+        width: min(100vw - 24px, 1120px);
+        margin-top: 20px;
+      }
+
+      .grid {
+        grid-template-columns: 1fr;
+      }
+
+      .explain {
+        grid-template-columns: 1fr;
+      }
+    }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Gemma4 Promoted Latency Optimizations</h1>
+    <div class="subtitle">
+      Promoted-only summary for the H100 Gemma4 FP8 Dynamic c1-c8 first-speakable path.
+      Source branch: <code>wonderful/gemma4-latency</code>. Promoted commit:
+      <code>74faf18 Promote Gemma grouped decode c1-c8 candidate</code>.
+    </div>
+  </header>
+
+  <section>
+    <h2>Promoted Result</h2>
+    <div class="grid">
+      <div class="stat">
+        <strong>202 ms</strong>
+        <span>c1 TTFS p50</span>
+      </div>
+      <div class="stat">
+        <strong>236 ms</strong>
+        <span>c4 TTFS p50</span>
+      </div>
+      <div class="stat">
+        <strong>264 ms</strong>
+        <span>c8 TTFS p50</span>
+      </div>
+    </div>
+    <p class="small">
+      Benchmark gate: canonical sequential script, <code>temperature=0</code>,
+      <code>x-session-id</code>, 80 requests per rung, zero failures.
+    </p>
+  </section>
+
+  <section>
+    <h2>Runtime Profile <span class="pill">promoted</span></h2>
+    <p>
+      These environment flags are the promoted source-level changes. They keep the
+      behavior opt-in and preserve upstream behavior when unset.
+    </p>
+    <pre><code>export VLLM_USE_GEMMA4_SLIDING_PREFILL_SPECIALIZATION=1
+export VLLM_USE_GEMMA4_GROUPED_DECODE_SPECIALIZATION=1
+export VLLM_GEMMA4_GROUPED_DECODE_MIN_BATCH=15
+export VLLM_WONDERFUL_TRITON_ATTN_DECODE_SEGMENTS=32
+export VLLM_WONDERFUL_TRITON_ATTN_DECODE_NUM_STAGES=1
+unset VLLM_WONDERFUL_TRITON_ATTN_DECODE_NUM_WARPS</code></pre>
+
+    <h3>Serving shape</h3>
+    <pre><code>--kv-cache-dtype fp8_e4m3
+--attention-backend triton_attn
+--max-model-len 32768
+--max-num-batched-tokens 4096
+--max-num-seqs 16
+--gpu-memory-utilization 0.94
+--enable-prefix-caching
+--enable-chunked-prefill
+--generation-config vllm
+--default-chat-template-kwargs '{"enable_thinking": false}'</code></pre>
+  </section>
+
+  <section>
+    <h2>Promoted Changes With Code</h2>
+
+    <div class="opt">
+      <h3>1. Sliding-prefill specialization</h3>
+      <p>
+        This is the promoted warm-turn prefill path. It only routes into the
+        specialized kernel when the shape is exactly the Gemma4 sliding-window
+        case we measured: one sequence, causal prefill, FP8 per-tensor KV cache,
+        32 query heads, 16 KV heads, head dimension 256, and a 1024-token
+        sliding window.
+      </p>
+
+      <p class="code-caption">Dispatch gate in <code>vllm/v1/attention/backends/triton_attn.py</code></p>
+      <pre><code>if self.use_gemma4_sliding_prefill_specialization:
+    q_view = query[:num_actual_tokens]
+    out_view = output[:num_actual_tokens]
+    q_descale_arg = layer._q_scale_float if q_descale is not None else None
+    k_descale_arg = layer._k_scale_float if k_descale is not None else None
+    v_descale_arg = layer._v_scale_float if v_descale is not None else None
+    miss_reason = gemma4_sliding_prefill_attention(
+        q=q_view,
+        k=key_cache,
+        v=value_cache,
+        out=out_view,
+        cu_seqlens_q=cu_seqlens_q,
+        max_seqlen_q=max_seqlen_q,
+        seqused_k=seqused_k,
+        max_seqlen_k=max_seqlen_k,
+        block_table=block_table,
+        q_descale=q_descale_arg,
+        k_descale=k_descale_arg,
+        v_descale=v_descale_arg,
+        kv_quant_mode=self._kv_quant_mode,
+        softmax_scale=self.scale,
+        causal=attn_metadata.causal,
+        window_size=self.sliding_window,
+        softcap=self.logits_soft_cap,
+        output_scale=output_scale,
+        ...
+    )
+    if miss_reason is None:
+        return output</code></pre>
+
+      <p class="code-caption">Shape guard and launch in <code>triton_gemma4_sliding_prefill_attention.py</code></p>
+      <pre><code>if max_seqlen_q &lt;= 1:
+    return "decode"
+if q.shape[1] != 32 or q.shape[2] != 256:
+    return "query_shape"
+if k.shape[1] != 16 or k.shape[2] != 16 or k.shape[3] != 256:
+    return "key_shape"
+if window_size != (1023, 0):
+    return "window"
+if q.dtype != current_platform.fp8_dtype():
+    return "query_dtype"
+if kv_quant_mode != KVQuantMode.FP8_PER_TENSOR:
+    return "kv_quant_mode"
+
+block_q = 8
+_gemma4_sliding_prefill_fp8_kernel[
+    (triton.cdiv(max_seqlen_q, block_q), k.shape[2])
+](
+    q, k, v, out, block_table,
+    q_descale, k_descale, v_descale,
+    max_seqlen_q,
+    max_seqlen_k,
+    max_seqlen_k - max_seqlen_q,
+    softmax_scale,
+    ...
+    BLOCK_Q=block_q,
+    BLOCK_M=block_q * 2,
+    TILE_N=64,
+    HEAD=256,
+    BLOCK_SIZE=k.shape[1],
+    WINDOW=1024,
+    num_warps=4,
+    num_stages=3,
+)</code></pre>
+
+      <p class="code-caption">Kernel core: online softmax over the sliding window</p>
+      <pre><code>score_scale = softmax_scale * q_scale * k_scale
+value_scale = v_scale
+
+for tile_idx in range(loop_lo, loop_hi):
+    seq_offsets = tile_idx * TILE_N + offs_n
+    logical_block = seq_offsets // BLOCK_SIZE
+    physical_block = tl.load(
+        block_table + logical_block * block_table_stride_1,
+        mask=tile_mask,
+        other=0,
+    ).to(tl.int64)
+
+    k_tile = tl.load(k + k_offsets, mask=tile_mask[None, :], other=0.0)
+    v_tile = tl.load(v + v_offsets, mask=tile_mask[:, None], other=0.0)
+
+    scores = tl.dot(q_tile, k_tile) * score_scale
+    query_abs = context_len + q_pos
+    keep = (
+        q_mask[:, None]
+        &amp; tile_mask[None, :]
+        &amp; (seq_offsets[None, :] &lt;= query_abs[:, None])
+        &amp; ((query_abs[:, None] - seq_offsets[None, :]) &lt; WINDOW)
+    )
+    scores = tl.where(keep, scores, float("-inf"))
+
+    m_new = tl.maximum(m_i, tl.max(scores, axis=1))
+    p = tl.exp(scores - m_new[:, None])
+    alpha = tl.exp(m_i - m_new)
+    l_i = l_i * alpha + tl.sum(p, axis=1)
+    acc = acc * alpha[:, None] + tl.dot(p.to(v_tile.dtype), v_tile)
+    m_i = m_new
+
+acc = (acc / l_i[:, None]) * value_scale
+tl.store(out + out_offsets, acc, mask=q_mask[:, None])</code></pre>
+
+      <div class="explain">
+        <div>
+          <strong>Why it is safe</strong>
+          <p>
+            The wrapper returns a miss reason unless every semantic assumption is
+            true. Misses fall back to upstream <code>unified_attention</code>.
+          </p>
+        </div>
+        <div>
+          <strong>Why it helps</strong>
+          <p>
+            For warm voice turns, the prompt is mostly cached history plus a
+            small suffix. This kernel computes only the causal 1024-token
+            sliding window needed by the suffix, with FP8 scales applied inside
+            the score/value math.
+          </p>
+        </div>
+      </div>
+    </div>
+
+    <div class="opt">
+      <h3>2. Grouped <code>q_len == 1</code> sliding decode</h3>
+      <p>
+        This is the promoted hot decode path. It groups the two query heads that
+        share each KV head and computes both together for the sliding-attention
+        layers during one-token decode.
+      </p>
+
+      <p class="code-caption">Promoted batch guard in <code>triton_attn.py</code></p>
+      <pre><code>if (
+    self.use_gemma4_grouped_decode_specialization
+    and self.attn_type == AttentionType.DECODER
+    and max_seqlen_q == 1
+    and seqused_k.shape[0] &gt;= self._grouped_decode_min_batch
+    and attn_metadata.causal is True
+    and not self._is_per_token_head_quant
+):
+    grouped_hit = gemma4_grouped_sliding_decode_attention(
+        q=query[:num_actual_tokens],
+        k=key_cache,
+        v=value_cache,
+        out=output[:num_actual_tokens],
+        seqused_k=seqused_k,
+        block_table=block_table,
+        q_descale=layer._q_scale_float if q_descale is not None else None,
+        k_descale=layer._k_scale_float if k_descale is not None else None,
+        v_descale=layer._v_scale_float if v_descale is not None else None,
+        kv_quant_mode=self._kv_quant_mode,
+        softmax_scale=self.scale,
+        window_size=self.sliding_window,
+        ...
+    )
+    if grouped_hit:
+        return output</code></pre>
+
+      <p class="code-caption">Kernel signature and grouped head layout</p>
+      <pre><code>@triton.jit
+def _grouped_sliding256_decode_kernel(
+    q_ptr, k_ptr, v_ptr, block_table_ptr, seq_lens_ptr, out_ptr,
+    ...
+    BLOCK_SIZE: tl.constexpr,
+    HEAD_SIZE: tl.constexpr,
+    HEAD_SIZE_PADDED: tl.constexpr,
+    TILE_SIZE: tl.constexpr,
+    Q_PER_KV: tl.constexpr,
+    WINDOW: tl.constexpr,
+):
+    seq = tl.program_id(0)
+    kvh = tl.program_id(1)
+    offs_q = tl.arange(0, Q_PER_KV)
+    offs_d = tl.max_contiguous(tl.arange(0, HEAD_SIZE_PADDED), 16)
+    offs_t = tl.max_contiguous(tl.arange(0, TILE_SIZE), 16)
+    qh = kvh * Q_PER_KV + offs_q
+
+    q_base = q_ptr + seq * stride_q0 + qh[:, None] * stride_q1
+    Q = tl.load(q_base + offs_d[None, :] * stride_q2, ...)</code></pre>
+
+      <p class="code-caption">Kernel core: one sliding-window decode step</p>
+      <pre><code>score_scale = softmax_scale * q_scale * k_scale
+
+for tile_start in range(0, WINDOW, TILE_SIZE):
+    pos = first + tile_start + offs_t
+    logical_block = pos // BLOCK_SIZE
+    token = pos - logical_block * BLOCK_SIZE
+    phys = tl.load(
+        block_table_ptr + seq * stride_bt0 + logical_block * stride_bt1,
+        mask=valid,
+        other=0,
+    ).to(tl.int64)
+
+    k_base = (
+        k_ptr
+        + phys[None, :] * stride_k0
+        + token[None, :] * stride_k1
+        + kvh * stride_k2
+    )
+    v_base = (
+        v_ptr
+        + phys[:, None] * stride_v0
+        + token[:, None] * stride_v1
+        + kvh * stride_v2
+    )
+    k_base = tl.multiple_of(k_base, (16, 16))
+    v_base = tl.multiple_of(v_base, (16, 16))
+
+    K = tl.load(k_base + offs_d[:, None] * stride_k3, ...).to(Q.dtype)
+    V = tl.load(v_base + offs_d[None, :] * stride_v3, ...).to(Q.dtype)
+    S = score_scale * tl.dot(Q, K)
+    S = tl.where(valid[None, :], S, -float("inf"))
+
+    m_new = tl.maximum(M, tl.max(S, axis=1))
+    P = tl.exp(S - m_new[:, None])
+    alpha = tl.exp(M - m_new)
+    L = L * alpha + tl.sum(P, axis=1)
+    acc = acc * alpha[:, None] + tl.dot(P.to(V.dtype), V)
+    M = m_new
+
+tl.store(out_ptr + ..., (acc / L[:, None]) * v_scale, mask=dim_mask[None, :])</code></pre>
+
+      <p class="code-caption">Shape guard and launch</p>
+      <pre><code>if q.shape[2] != 256:
+    return False
+if q.shape[1] != 32 or k.shape[2] != 16:
+    return False
+if window_size != (1023, 0):
+    return False
+if kv_quant_mode != KVQuantMode.FP8_PER_TENSOR:
+    return False
+
+q_per_kv = q.shape[1] // k.shape[2]
+_grouped_sliding256_decode_kernel[(q.shape[0], k.shape[2])](
+    q, k, v, block_table, seqused_k, out,
+    ...
+    k.shape[1],
+    q.shape[2],
+    256,
+    32,
+    q_per_kv,
+    1024,
+    num_warps=4,
+    num_stages=3,
+)
+return True</code></pre>
+
+      <div class="explain">
+        <div>
+          <strong>Why it is safe</strong>
+          <p>
+            It only accepts the exact sliding decode shape. Full/global layers,
+            non-FP8-per-tensor KV, softcap, sinks, prefix-bias, and unsupported
+            backend modes fall back.
+          </p>
+        </div>
+        <div>
+          <strong>Why it helps</strong>
+          <p>
+            In Gemma4 sliding layers, each KV head serves two Q heads. Computing
+            the two Q heads together reuses the same KV tile and reduces the hot
+            one-token decode attention overhead.
+          </p>
+        </div>
+      </div>
+    </div>
+
+    <div class="opt">
+      <h3>3. Decode launch tuning and route counters</h3>
+      <p>
+        The promoted profile also fixes the decode launch geometry used by the
+        remaining unified attention fallback. The grouped specialization handles
+        the promoted sliding hot path; these knobs keep the fallback path from
+        drifting back to generic defaults.
+      </p>
+
+      <p class="code-caption">Environment-backed tuning values</p>
+      <pre><code>self._decode_num_stages = envs.VLLM_WONDERFUL_TRITON_ATTN_DECODE_NUM_STAGES
+self._decode_num_warps = envs.VLLM_WONDERFUL_TRITON_ATTN_DECODE_NUM_WARPS
+
+unified_attention(
+    q=query[:num_actual_tokens],
+    k=key_cache,
+    v=value_cache,
+    out=output[:num_actual_tokens],
+    ...
+    num_par_softmax_segments=num_par_softmax_segments,
+    ...
+    decode_num_stages=self._decode_num_stages,
+    decode_num_warps=self._decode_num_warps,
+)</code></pre>
+
+      <p class="code-caption">Promoted values</p>
+      <pre><code>export VLLM_WONDERFUL_TRITON_ATTN_DECODE_SEGMENTS=32
+export VLLM_WONDERFUL_TRITON_ATTN_DECODE_NUM_STAGES=1
+unset VLLM_WONDERFUL_TRITON_ATTN_DECODE_NUM_WARPS</code></pre>
+
+      <p class="code-caption">Route instrumentation used to prove coverage</p>
+      <pre><code>def _record_grouped_decode_result(self, hit, max_seqlen_q, max_seqlen_k):
+    self._grouped_decode_attempts += 1
+    if hit:
+        self._grouped_decode_hits += 1
+        if not self._grouped_decode_first_hit_logged:
+            self._grouped_decode_first_hit_logged = True
+            logger.info(
+                "Gemma4 grouped decode specialization first hit: "
+                "q_len=%d kv_len=%d",
+                max_seqlen_q,
+                max_seqlen_k,
+            )</code></pre>
+
+      <div class="explain">
+        <div>
+          <strong>Why it is safe</strong>
+          <p>
+            The tuning is env-gated. If unset, the backend uses normal defaults.
+            Route counters were kept because this optimization is only useful
+            when the endpoint actually hits the intended path.
+          </p>
+        </div>
+        <div>
+          <strong>Why it helps</strong>
+          <p>
+            The measured c1-c8 candidate depends on predictable launch geometry:
+            32 softmax segments and one decode stage for the fallback path, plus
+            grouped decode only past the batch threshold where it wins.
+          </p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Math Explanation</h2>
+    <div class="math">
+      <p><strong>First-speakable latency model</strong></p>
+      <p>
+        <code>TTFS ~= TTFT + N_speakable * ITL_visible + output_path_overhead</code>
+      </p>
+      <p>
+        The promoted changes attack the two terms that were safe to improve:
+        prefill time for warm turns and per-token decode attention. They do not
+        claim to eliminate dense MLP cost.
+      </p>
+    </div>
+
+    <div class="math">
+      <p><strong>Warm-prefix prefill</strong></p>
+      <p>
+        With prefix caching, a multi-turn voice request has a large cached prefix
+        <code>P</code> and a small new suffix <code>S</code>. The useful goal is:
+      </p>
+      <p>
+        <code>prefill_work(P + S) -> cache_lookup(P) + prefill_work(S)</code>
+      </p>
+      <p>
+        Sliding-prefill specialization is promoted because it improves the warm
+        suffix path without changing the model semantics.
+      </p>
+    </div>
+
+    <div class="math">
+      <p><strong>Decode specialization</strong></p>
+      <p>
+        During generation, each active request usually decodes one new query token:
+        <code>q_len = 1</code>. A generic attention kernel carries shape-general
+        overhead. The promoted grouped sliding decode specializes this hot case:
+      </p>
+      <p>
+        <code>attention_step_generic(q_len=1, sliding) -> attention_step_grouped(q_len=1, sliding)</code>
+      </p>
+      <p>
+        The <code>MIN_BATCH=15</code> guard is part of the math: if the batch is too
+        small, fixed launch and routing costs can dominate the specialized kernel
+        win.
+      </p>
+    </div>
+  </section>
+
+  <section>
+    <h2>Benchmark Gate</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Concurrency</th>
+          <th>TTFT p50/p95</th>
+          <th>TTFS p50/p95</th>
+          <th>Total p50/p95</th>
+          <th>Failures</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>1</td>
+          <td>69 / 82 ms</td>
+          <td><strong>202 / 246 ms</strong></td>
+          <td>918 / 1319 ms</td>
+          <td>0 / 80</td>
+        </tr>
+        <tr>
+          <td>2</td>
+          <td>90 / 107 ms</td>
+          <td><strong>222 / 274 ms</strong></td>
+          <td>1029 / 1389 ms</td>
+          <td>0 / 80</td>
+        </tr>
+        <tr>
+          <td>4</td>
+          <td>91 / 114 ms</td>
+          <td><strong>236 / 306 ms</strong></td>
+          <td>1140 / 1550 ms</td>
+          <td>0 / 80</td>
+        </tr>
+        <tr>
+          <td>8</td>
+          <td>99 / 214 ms</td>
+          <td><strong>264 / 376 ms</strong></td>
+          <td>1292 / 1738 ms</td>
+          <td>0 / 80</td>
+        </tr>
+      </tbody>
+    </table>
+    <p class="small">
+      Remote artifacts:
+      <code>/opt/dlami/nvme/gemma-latency-lab/decode-route-harness/decode_route_harness_20260701T214509Z/results/</code>
+    </p>
+  </section>
+</main>
+</body>
+</html>

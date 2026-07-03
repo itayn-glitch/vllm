@@ -35,6 +35,33 @@ is_batch_invariant = envs.VLLM_BATCH_INVARIANT
 float8_info = torch.finfo(current_platform.fp8_dtype())
 
 
+def can_use_small_q_3d_verifier(
+    *,
+    enabled: bool,
+    max_seqlen_q: int,
+    num_query_tokens: int,
+    softmax_segm_rows: int | None,
+    sliding_window_val: int = 0,
+    chunk_lookback: int = -1,
+    use_causal: bool = True,
+    use_per_seq_causal: bool = False,
+    use_mm_prefix: bool = False,
+    is_batch_invariant: bool = False,
+) -> bool:
+    return (
+        enabled
+        and 1 < max_seqlen_q <= 8
+        and sliding_window_val <= 0
+        and chunk_lookback == -1
+        and use_causal
+        and not use_per_seq_causal
+        and not use_mm_prefix
+        and not is_batch_invariant
+        and softmax_segm_rows is not None
+        and num_query_tokens <= softmax_segm_rows
+    )
+
+
 @triton.jit
 def _cast_kv_tile(data, Q, tensor_scale, KV_QUANT_MODE: tl.constexpr):
     """Cast a loaded KV tile to Q's dtype, dequantizing if needed.
@@ -1008,6 +1035,22 @@ def unified_attention(
             f"(out.stride(1) = {out.stride(1)} != head_size = {head_size})."
         )
 
+    softmax_segm_rows = (
+        None if softmax_segm_output is None else softmax_segm_output.shape[0]
+    )
+    small_q_3d = can_use_small_q_3d_verifier(
+        enabled=envs.VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D,
+        max_seqlen_q=max_seqlen_q,
+        num_query_tokens=q.shape[0],
+        softmax_segm_rows=softmax_segm_rows,
+        sliding_window_val=sliding_window_val,
+        chunk_lookback=chunk_lookback,
+        use_causal=use_causal,
+        use_per_seq_causal=use_per_seq_causal,
+        use_mm_prefix=use_mm_prefix,
+        is_batch_invariant=is_batch_invariant,
+    )
+
     # Launch the 2D kernel if
     # 1. No intermediate tiled softmax buffers for the 3D kernel have been allocated, or
     # 2. The batch includes at least one prefill request, or
@@ -1019,8 +1062,8 @@ def unified_attention(
         or softmax_segm_output is None
         or softmax_segm_max is None
         or softmax_segm_expsum is None
-        or max_seqlen_q > 1
-        or num_seqs > seq_threshold_3D
+        or (max_seqlen_q > 1 and not small_q_3d)
+        or (num_seqs > seq_threshold_3D and not small_q_3d)
         or is_batch_invariant
     )
 

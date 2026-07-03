@@ -91,12 +91,17 @@ if TYPE_CHECKING:
     VLLM_USE_GEMMA4_SLIDING_PREFILL_SPECIALIZATION: bool = False
     VLLM_GEMMA4_SLIDING_PREFILL_LOG_INTERVAL: int = 1000
     VLLM_USE_GEMMA4_GROUPED_DECODE_SPECIALIZATION: bool = False
+    VLLM_USE_GEMMA4_GROUPED_GLOBAL_DECODE_SPECIALIZATION: bool = False
+    VLLM_GEMMA4_GROUPED_GLOBAL_DECODE_MIN_KV_LEN: int = 2048
+    VLLM_WONDERFUL_GEMMA4_MTP_V2_RUNNER: bool = False
     VLLM_GEMMA4_GROUPED_DECODE_LOG_INTERVAL: int = 1000
     VLLM_GEMMA4_GROUPED_DECODE_MIN_BATCH: int = 0
     VLLM_GEMMA4_DECODE_ROUTE_LOG_INTERVAL: int = 0
     VLLM_WONDERFUL_TRITON_ATTN_DECODE_SEGMENTS: int | None = None
     VLLM_WONDERFUL_TRITON_ATTN_DECODE_NUM_STAGES: int | None = None
     VLLM_WONDERFUL_TRITON_ATTN_DECODE_NUM_WARPS: int | None = None
+    VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D: bool = False
+    VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D_ROWS: int = 0
     VLLM_GPU_SYNC_CHECK: Literal["warn", "error"] | None = None
     MAX_JOBS: str | None = None
     NVCC_THREADS: str | None = None
@@ -604,6 +609,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_USE_GEMMA4_GROUPED_DECODE_SPECIALIZATION": lambda: bool(
         int(os.getenv("VLLM_USE_GEMMA4_GROUPED_DECODE_SPECIALIZATION", "0"))
     ),
+    "VLLM_USE_GEMMA4_GROUPED_GLOBAL_DECODE_SPECIALIZATION": lambda: bool(
+        int(
+            os.getenv(
+                "VLLM_USE_GEMMA4_GROUPED_GLOBAL_DECODE_SPECIALIZATION", "0"
+            )
+        )
+    ),
+    "VLLM_GEMMA4_GROUPED_GLOBAL_DECODE_MIN_KV_LEN": lambda: int(
+        os.getenv("VLLM_GEMMA4_GROUPED_GLOBAL_DECODE_MIN_KV_LEN", "2048")
+    ),
+    "VLLM_WONDERFUL_GEMMA4_MTP_V2_RUNNER": lambda: bool(
+        int(os.getenv("VLLM_WONDERFUL_GEMMA4_MTP_V2_RUNNER", "0"))
+    ),
     "VLLM_GEMMA4_GROUPED_DECODE_LOG_INTERVAL": lambda: int(
         os.getenv("VLLM_GEMMA4_GROUPED_DECODE_LOG_INTERVAL", "1000")
     ),
@@ -627,6 +645,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
         int(value)
         if (value := os.getenv("VLLM_WONDERFUL_TRITON_ATTN_DECODE_NUM_WARPS"))
         else None
+    ),
+    "VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D": lambda: bool(
+        int(os.getenv("VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D", "0"))
+    ),
+    "VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D_ROWS": lambda: int(
+        os.getenv("VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D_ROWS", "0")
     ),
     # If set, enable PyTorch's GPU<->CPU synchronization debug mode around
     # the worker's `execute_model` and `sample_tokens` calls. Valid values

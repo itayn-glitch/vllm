@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
 from typing import Any
@@ -22,6 +23,15 @@ from vllm.v1.request import Request
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 logger = init_logger(__name__)
+
+
+def _wonderful_warmup_sprint_decode() -> bool:
+    return bool(int(os.getenv("VLLM_WONDERFUL_WARMUP_SPRINT_DECODE", "0")))
+
+
+def _wonderful_warmup_sprint_decode_batch_sizes() -> list[int]:
+    raw_sizes = os.getenv("VLLM_WONDERFUL_WARMUP_SPRINT_DECODE_BATCH_SIZES", "")
+    return [int(raw_size) for raw_size in raw_sizes.split(",") if raw_size.strip()]
 
 
 def run_mixed_prefill_decode_warmup(
@@ -284,6 +294,60 @@ def warmup_kernels(
 
         worker_execute_model(decode_output)
         worker_sample_tokens(None)
+
+        sprint_decode_batch_sizes = _wonderful_warmup_sprint_decode_batch_sizes()
+        if _wonderful_warmup_sprint_decode() and decode_query_len != 1:
+            sprint_decode_len = decode_len + 1
+            sprint_block_counts = [
+                _warmup_block_count(sprint_decode_len, s) for s in kv_cache_specs
+            ]
+            sprint_block_deltas = [
+                sprint - decode
+                for sprint, decode in zip(sprint_block_counts, decode_block_counts)
+            ]
+            sprint_new_block = any(sprint_block_deltas)
+
+            if not sprint_decode_batch_sizes:
+                sprint_decode_batch_sizes = [num_reqs]
+            next_req = 0
+            for batch_size in sprint_decode_batch_sizes:
+                warmup_req_ids = req_ids[next_req : next_req + batch_size]
+                if len(warmup_req_ids) != batch_size:
+                    break
+                next_req += batch_size
+
+                sprint_cached_req_data = CachedRequestData.make_empty()
+                sprint_cached_req_data.req_ids = list(warmup_req_ids)
+                sprint_cached_req_data.num_computed_tokens = [decode_len] * batch_size
+                sprint_cached_req_data.num_output_tokens = [
+                    1 + decode_query_len
+                ] * batch_size
+                sprint_cached_req_data.new_block_ids = [
+                    (
+                        tuple(_alloc_blocks(n) for n in sprint_block_deltas)
+                        if sprint_new_block
+                        else None
+                    )
+                    for _ in range(batch_size)
+                ]
+
+                sprint_decode_output = SchedulerOutput.make_empty()
+                sprint_decode_output.scheduled_cached_reqs = sprint_cached_req_data
+                sprint_decode_output.num_scheduled_tokens = {
+                    req_id: 1 for req_id in warmup_req_ids
+                }
+                sprint_decode_output.total_num_scheduled_tokens = batch_size
+                sprint_decode_output.num_common_prefix_blocks = [
+                    0
+                ] * num_kv_cache_groups
+
+                logger.info(
+                    "Warming Wonderful sourcegate sprint q=1 decode path "
+                    "for batch_size=%d.",
+                    batch_size,
+                )
+                worker_execute_model(sprint_decode_output)
+                worker_sample_tokens(None)
 
     # Clean up - process finish_req_ids.
     cleanup_output = SchedulerOutput.make_empty()

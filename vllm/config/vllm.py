@@ -527,6 +527,23 @@ class VllmConfig:
         if self.model_config is not None and self.model_config.is_diffusion:
             return True
 
+        if self._use_wonderful_gemma4_mtp_v2_runner():
+            if not HAS_TRITON:
+                logger.warning_once(
+                    "Wonderful Gemma4 MTP V2 runner requires Triton; using the "
+                    "V1 model runner instead."
+                )
+                return False
+            unsupported = self._get_v2_model_runner_unsupported_features()
+            if unsupported:
+                logger.warning_once(
+                    "Wonderful Gemma4 MTP V2 runner does not support %s; using "
+                    "the V1 model runner instead.",
+                    ", ".join(unsupported),
+                )
+                return False
+            return True
+
         if not self._is_default_v2_model_runner_model():
             return False
 
@@ -558,6 +575,15 @@ class VllmConfig:
         architectures = getattr(model_config, "architectures", [])
         return any(
             arch in DEFAULT_V2_MODEL_RUNNER_ARCHITECTURES for arch in architectures
+        )
+
+    def _use_wonderful_gemma4_mtp_v2_runner(self) -> bool:
+        return (
+            envs.VLLM_WONDERFUL_GEMMA4_MTP_V2_RUNNER
+            and self.model_config is not None
+            and self.model_config.runner_type == "generate"
+            and self.speculative_config is not None
+            and self.speculative_config.use_gemma4_mtp()
         )
 
     @property

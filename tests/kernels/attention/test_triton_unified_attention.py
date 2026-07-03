@@ -8,7 +8,10 @@ import torch
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import next_power_of_2
 from vllm.utils.torch_utils import set_random_seed
-from vllm.v1.attention.ops.triton_unified_attention import unified_attention
+from vllm.v1.attention.ops.triton_unified_attention import (
+    can_use_small_q_3d_verifier,
+    unified_attention,
+)
 from vllm.v1.kv_cache_interface import KVQuantMode
 
 DEVICE_TYPE = current_platform.device_type
@@ -28,6 +31,66 @@ NUM_BLOCKS = [32768, 2048]
 # 0: use 2D kernel for decode
 # 8: use 3D kernel for decode
 SEQ_THRESHOLD_3D_VALUES = [0, 8]
+
+
+@pytest.mark.parametrize(
+    ("concurrency", "num_speculative_tokens", "rows", "expected"),
+    [
+        (1, 4, 80, True),
+        (4, 4, 80, True),
+        (8, 4, 80, True),
+        (15, 4, 80, True),
+        (16, 4, 80, True),
+        (17, 4, 80, False),
+        (15, 5, 80, False),
+        (15, 5, 96, True),
+        (16, 6, 112, True),
+    ],
+)
+def test_small_q_3d_verifier_row_contract(
+    concurrency: int,
+    num_speculative_tokens: int,
+    rows: int,
+    expected: bool,
+) -> None:
+    verifier_q_len = num_speculative_tokens + 1
+    assert (
+        can_use_small_q_3d_verifier(
+            enabled=True,
+            max_seqlen_q=verifier_q_len,
+            num_query_tokens=concurrency * verifier_q_len,
+            softmax_segm_rows=rows,
+        )
+        is expected
+    )
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"enabled": False},
+        {"max_seqlen_q": 1},
+        {"max_seqlen_q": 9},
+        {"sliding_window_val": 1024},
+        {"chunk_lookback": 0},
+        {"use_causal": False},
+        {"use_per_seq_causal": True},
+        {"use_mm_prefix": True},
+        {"is_batch_invariant": True},
+        {"softmax_segm_rows": None},
+    ],
+)
+def test_small_q_3d_verifier_rejects_non_global_decode_cases(
+    kwargs: dict[str, object],
+) -> None:
+    args = {
+        "enabled": True,
+        "max_seqlen_q": 5,
+        "num_query_tokens": 40,
+        "softmax_segm_rows": 80,
+    }
+    args.update(kwargs)
+    assert not can_use_small_q_3d_verifier(**args)
 
 
 def ref_paged_attn(

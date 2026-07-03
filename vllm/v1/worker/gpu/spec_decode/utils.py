@@ -17,12 +17,17 @@ class DraftTokensHandler:
         self.req_ids: list[str] = []
         self.draft_tokens_np: np.ndarray | None = None
         self.num_draft_tokens: int = 0
+        self.num_draft_tokens_per_req: list[int] | None = None
 
     def set_draft_tokens(
-        self, input_batch: InputBatch, draft_tokens: torch.Tensor
+        self,
+        input_batch: InputBatch,
+        draft_tokens: torch.Tensor,
+        num_draft_tokens_per_req: list[int] | None = None,
     ) -> None:
         self.req_ids = input_batch.req_ids
         self.num_draft_tokens = draft_tokens.shape[1]
+        self.num_draft_tokens_per_req = num_draft_tokens_per_req
         if not input_batch.has_structured_output_reqs:
             # No draft token validation needs to be performed by
             # the scheduler for this batch.
@@ -45,9 +50,23 @@ class DraftTokensHandler:
         if self.draft_tokens_np is not None:
             self.copy_event.synchronize()
             draft_token_ids = self.draft_tokens_np.tolist()
+            if self.num_draft_tokens_per_req is not None:
+                draft_token_ids = [
+                    ids[:num_draft_tokens]
+                    for ids, num_draft_tokens in zip(
+                        draft_token_ids, self.num_draft_tokens_per_req
+                    )
+                ]
         else:
             # This case only happens when async scheduling is disabled.
-            draft_token_ids = [[-1] * self.num_draft_tokens for _ in self.req_ids]
+            num_draft_tokens_per_req = self.num_draft_tokens_per_req
+            if num_draft_tokens_per_req is None:
+                num_draft_tokens_per_req = [self.num_draft_tokens] * len(
+                    self.req_ids
+                )
+            draft_token_ids = [
+                [-1] * num_draft_tokens for num_draft_tokens in num_draft_tokens_per_req
+            ]
         return DraftTokenIds(self.req_ids, draft_token_ids)
 
 
