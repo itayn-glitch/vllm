@@ -110,14 +110,30 @@ class RejectionSampler:
 
         draft_sampled = input_batch.input_ids[input_batch.logits_indices]
         pos = input_batch.positions[input_batch.logits_indices]
-        processed_logits = self.sampler.apply_sampling_params(
-            logits,
-            input_batch.expanded_idx_mapping,
-            input_batch.idx_mapping_np,
-            pos,
-            draft_sampled,
-            input_batch.expanded_local_pos,
+
+        max_num_logprobs = self.sampler.sampling_states.max_num_logprobs(
+            input_batch.idx_mapping_np
         )
+        return_logprobs = max_num_logprobs != NO_LOGPROBS
+        if self.sampler.is_greedy_fastpath_eligible(
+            input_batch.idx_mapping_np, return_logprobs
+        ):
+            # Every request this step is a pure temperature=0 greedy request
+            # with nothing else to apply, so apply_sampling_params (and its
+            # fp32 logits copy) would be a no-op. rejection_sample's kernels
+            # already cast logits to fp32 internally on load, so passing the
+            # raw (uncopied) logits through is bit-for-bit identical to
+            # passing the copied fp32 tensor, minus the wasted copy.
+            processed_logits = logits
+        else:
+            processed_logits = self.sampler.apply_sampling_params(
+                logits,
+                input_batch.expanded_idx_mapping,
+                input_batch.idx_mapping_np,
+                pos,
+                draft_sampled,
+                input_batch.expanded_local_pos,
+            )
         sampled, num_sampled = rejection_sample(
             processed_logits,
             draft_logits,

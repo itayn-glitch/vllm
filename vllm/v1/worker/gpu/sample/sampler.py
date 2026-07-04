@@ -143,6 +143,50 @@ class Sampler:
         )
         return sampler_output
 
+    def is_greedy_fastpath_eligible(
+        self,
+        idx_mapping_np: np.ndarray,
+        return_logprobs: bool,
+    ) -> bool:
+        """Whether `apply_sampling_params` is a provable no-op for every
+        request in this step, so it (and its fp32 logits copy) can be
+        skipped entirely and sampling can operate directly on the raw,
+        uncopied logits.
+
+        This holds iff every request in the step is greedy (temperature=0)
+        with no penalties, logit bias (incl. allowed_token_ids/min_tokens),
+        bad words, or min_p, and no logprobs are requested for this step
+        (logprobs need the processed logits, not just the sampled token).
+
+        Note: for temperature=0, top_k/top_p/min_p can never change which
+        token is selected (they only ever remove candidates other than the
+        top one), so they don't strictly need to gate this fast path. We
+        still require them to be unset (the vLLM defaults: top_k=vocab_size,
+        top_p=1.0, min_p=0.0) as a conservative, cheap-to-check safety
+        margin against subtle tie-breaking differences.
+        """
+        if return_logprobs:
+            return False
+        temp_np = self.sampling_states.temperature.np[idx_mapping_np]
+        if not np.all(temp_np == 0.0):
+            return False
+        if np.any(self.penalties_state.use_penalty[idx_mapping_np]):
+            return False
+        if np.any(self.logit_bias_state.use_logit_bias[idx_mapping_np]):
+            return False
+        if int(self.bad_words_state.num_bad_words.np[idx_mapping_np].max()) != 0:
+            return False
+        min_p_np = self.sampling_states.min_p.np[idx_mapping_np]
+        if not np.all(min_p_np == 0.0):
+            return False
+        top_k_np = self.sampling_states.top_k.np[idx_mapping_np]
+        if np.any(top_k_np != self.sampling_states.vocab_size):
+            return False
+        top_p_np = self.sampling_states.top_p.np[idx_mapping_np]
+        if not np.all(top_p_np == 1.0):
+            return False
+        return True
+
     def apply_sampling_params(
         self,
         logits: torch.Tensor,
@@ -205,6 +249,25 @@ class Sampler:
         expanded_local_pos: torch.Tensor,
         return_logprobs: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.is_greedy_fastpath_eligible(idx_mapping_np, return_logprobs):
+            # Every request this step is a pure temperature=0 greedy request
+            # with nothing else to apply, so apply_sampling_params (and its
+            # fp32 logits copy) would be a no-op. Skip straight to the same
+            # gumbel_sample kernel the slow path would reach anyway; for
+            # temperature=0 rows it already skips noise generation and
+            # temperature scaling internally, so the result is bit-for-bit
+            # identical to the slow path's, minus the wasted upstream
+            # copy/kernel launches.
+            sampled = gumbel_sample(
+                logits,
+                expanded_idx_mapping,
+                self.sampling_states.temperature.gpu,
+                self.sampling_states.seeds.gpu,
+                pos,
+                apply_temperature=False,
+                use_fp64=self.use_fp64_gumbel,
+            )
+            return sampled, logits
         processed_logits = self.apply_sampling_params(
             logits,
             expanded_idx_mapping,
