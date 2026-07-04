@@ -830,6 +830,38 @@ class TritonAttentionImpl(AttentionImpl):
             if miss_reason is None:
                 return output
 
+        # Flash-fp8 for GLOBAL head-512 prefill+verify (q>1), gated (default off).
+        # q=1 decode and all sliding/local layers stay on the promoted Triton kernels
+        # (flash loses there). fp8 query is dequantized to bf16 (the fp8-dequant paged
+        # kernel is the only fp8-capable path); quality-equivalent to the promoted fp8-q
+        # path (identical error vs full precision). CUDA-graph safe.
+        if (
+            envs.VLLM_WONDERFUL_FLASH_GLOBAL
+            and self.attn_type == AttentionType.DECODER
+            and key_cache.shape[-1] == 512
+            and self.sliding_window == (-1, -1)
+            and max_seqlen_q > 1
+            and key_cache.dtype == self.fp8_dtype
+            and attn_metadata.causal is True
+            and self._kv_quant_mode == KVQuantMode.FP8_PER_TENSOR
+            and not self._is_per_token_head_quant
+        ):
+            from flash_attn_interface import _flash_attn_forward as _flash_global_fwd
+            _q = query[:num_actual_tokens]
+            if _q.dtype == self.fp8_dtype:
+                _q = _q.to(torch.bfloat16) * layer._q_scale_float
+            _flash_global_fwd(
+                _q, key_cache, value_cache,
+                None, None, None, output[:num_actual_tokens],
+                cu_seqlens_q, None, None, None, seqused_k,
+                max_seqlen_q, max_seqlen_k, block_table, None, None,
+                None, None, None,
+                None, k_descale, v_descale,
+                self.scale, True, (-1, -1), self.logits_soft_cap,
+                True, None, (1 if max_seqlen_q >= 64 else 16), None, 0,
+            )
+            return output
+
         if self._decode_route_log_interval:
             self._record_unified_attention_route(
                 max_seqlen_q=max_seqlen_q,
