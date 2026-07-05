@@ -103,6 +103,7 @@ if TYPE_CHECKING:
     VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D: bool = False
     VLLM_WONDERFUL_FLASH_GLOBAL: bool = True
     VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D_ROWS: int = 0
+    VLLM_WONDERFUL_MEGA_GRAPH: bool = False
     VLLM_GPU_SYNC_CHECK: Literal["warn", "error"] | None = None
     MAX_JOBS: str | None = None
     NVCC_THREADS: str | None = None
@@ -655,6 +656,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D_ROWS": lambda: int(
         os.getenv("VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D_ROWS", "0")
+    ),
+    # Fuse the full greedy MTP-4 spec-decode step (target forward +
+    # compute_logits + rejection sampler + 4 draft proposer forwards) into a
+    # single captured CUDA graph replay, eliminating inter-kernel host launch
+    # glue. Gated additionally on: all-greedy no-penalty step, fp8 KV, and the
+    # Gemma4 MTP spec path. OFF by default; non-matching steps fall back to the
+    # current unfused path. See .cache/MEGA-GRAPH-DESIGN.md.
+    "VLLM_WONDERFUL_MEGA_GRAPH": lambda: bool(
+        int(os.getenv("VLLM_WONDERFUL_MEGA_GRAPH", "0"))
     ),
     # If set, enable PyTorch's GPU<->CPU synchronization debug mode around
     # the worker's `execute_model` and `sample_tokens` calls. Valid values
