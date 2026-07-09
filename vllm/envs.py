@@ -104,6 +104,7 @@ if TYPE_CHECKING:
     VLLM_WONDERFUL_FLASH_GLOBAL: bool = True
     VLLM_WONDERFUL_FLASH_GLOBAL_MIN_Q: int = 32
     VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D_ROWS: int = 0
+    VLLM_WONDERFUL_FUSED_ARGMAX: bool = False
     VLLM_GPU_SYNC_CHECK: Literal["warn", "error"] | None = None
     MAX_JOBS: str | None = None
     NVCC_THREADS: str | None = None
@@ -659,6 +660,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D_ROWS": lambda: int(
         os.getenv("VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D_ROWS", "0")
+    ),
+    # Wonderful block16: fuse the lm_head GEMM epilogue with a running argmax on
+    # the pure-greedy, no-grammar, no-logprobs, single-token sample path so the
+    # full [num_logits, 262k] logits tensor is never materialized in HBM.
+    # Default OFF; fail-closed to the full-logits argmax when any precondition
+    # (grammar, logprobs, TP>1, non-greedy, spec-decode verify) is unmet.
+    # Composes with VLLM_WONDERFUL_GREEDY_SKIP_SOFTCAP (argmax is softcap-invariant).
+    "VLLM_WONDERFUL_FUSED_ARGMAX": lambda: bool(
+        int(os.getenv("VLLM_WONDERFUL_FUSED_ARGMAX", "0"))
     ),
     # If set, enable PyTorch's GPU<->CPU synchronization debug mode around
     # the worker's `execute_model` and `sample_tokens` calls. Valid values

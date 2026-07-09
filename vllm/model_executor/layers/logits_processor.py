@@ -28,6 +28,13 @@ from vllm.platforms import current_platform
 _GREEDY_SKIP_SOFTCAP = os.getenv("VLLM_WONDERFUL_GREEDY_SKIP_SOFTCAP", "0") == "1"
 _skip_softcap_state = threading.local()
 
+# --- Wonderful: block16 fused lm_head-argmax (optimization #2) --------------
+# When VLLM_WONDERFUL_FUSED_ARGMAX=1, argmax-only call sites (get_top_tokens)
+# fuse the lm_head GEMM epilogue with a running argmax so the full
+# [num_logits, vocab] logits are never written to HBM. Fail-closed to the
+# materialize-then-argmax path when preconditions are unmet.
+_FUSED_ARGMAX = os.getenv("VLLM_WONDERFUL_FUSED_ARGMAX", "0") == "1"
+
 
 def _should_skip_softcap() -> bool:
     """True iff the env flag is set and the enclosing step opted in."""
@@ -143,6 +150,47 @@ class LogitsProcessor(PluggableLayer):
             logits = logits[..., : self.org_vocab_size]
         return logits
 
+    def _maybe_fused_argmax(
+        self,
+        lm_head: VocabParallelEmbedding,
+        hidden_states: torch.Tensor,
+        embedding_bias: torch.Tensor | None,
+        tp_size: int,
+    ) -> torch.Tensor | None:
+        """Fused lm_head-argmax fast path (block16). Returns argmax ids [M] or
+        None to fall through to the materialize-then-argmax path (fail-closed).
+        """
+        # Preconditions: single TP shard, no bias, positive scale, no vocab
+        # padding, and a dense (unquantized) weight the kernel can read directly.
+        if tp_size != 1 or embedding_bias is not None:
+            return None
+        if self.scale <= 0.0:
+            return None
+        if getattr(lm_head, "shard_indices", None) is not None:
+            if lm_head.shard_indices.num_org_vocab_padding > 0:
+                return None
+        weight = getattr(lm_head, "weight", None)
+        if not isinstance(weight, torch.Tensor) or weight.dtype not in (
+            torch.bfloat16,
+            torch.float16,
+            torch.float32,
+        ):
+            # Quantized (int4/Marlin) lm_head: the dense-weight kernel does not
+            # apply here. The int4 dequant epilogue is a documented follow-up.
+            return None
+        try:
+            from vllm.model_executor.layers.fused_lm_head_argmax import (
+                fused_lm_head_argmax,
+            )
+
+            argmax_ids, _ = fused_lm_head_argmax(
+                hidden_states, weight, scale=float(self.scale)
+            )
+            return argmax_ids.to(torch.int64)
+        except Exception:
+            # Any kernel/shape failure -> fall through to the exact path.
+            return None
+
     def get_top_tokens(
         self,
         lm_head: VocabParallelEmbedding,
@@ -161,6 +209,19 @@ class LogitsProcessor(PluggableLayer):
                 "non-positive logit scaling factors."
             )
         tp_size = get_tensor_model_parallel_world_size()
+
+        # Wonderful block16: fuse the lm_head GEMM with a running argmax so the
+        # full [M, vocab] logits are never materialized in HBM. Fail-closed: only
+        # for TP==1, a dense (unquantized) lm_head, no bias, positive scale, and
+        # no vocab padding. The fused argmax is softcap-invariant, so it composes
+        # with VLLM_WONDERFUL_GREEDY_SKIP_SOFTCAP by construction (never applies
+        # the softcap). Any unmet precondition falls through to the path below.
+        if _FUSED_ARGMAX:
+            fused = self._maybe_fused_argmax(
+                lm_head, hidden_states, embedding_bias, tp_size
+            )
+            if fused is not None:
+                return fused
 
         logits = lm_head.quant_method.apply(lm_head, hidden_states, bias=embedding_bias)
         # This path only ever returns argmax token ids, so the monotonic
