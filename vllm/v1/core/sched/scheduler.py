@@ -7,6 +7,7 @@ from collections.abc import Iterable
 from dataclasses import replace
 from typing import Any
 
+import vllm.envs as envs
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import VllmConfig
 from vllm.distributed.ec_transfer.ec_connector.base import (
@@ -429,6 +430,24 @@ class Scheduler(SchedulerInterface):
             throttle_prefills and not self.prefill_capacity_bound
         ) and any(not r.is_prefill_chunk for r in self.running)
 
+        # First-audio-aware scheduling (Wonderful): while any RUNNING request
+        # has finished its prompt prefill but is still decoding toward its
+        # first audio tokens (< VLLM_WONDERFUL_FIRST_AUDIO_TOKENS output
+        # tokens), throttle NEW prefill admission so decode steps stay fast and
+        # the first-audio latency (TTFS) tail stays low. `first_audio_budget`
+        # is the remaining new-prefill token budget for this step (0 => defer
+        # new prefills entirely). Never applied to running decodes.
+        first_audio_active = envs.VLLM_WONDERFUL_FIRST_AUDIO_PRIORITY and any(
+            r.num_computed_tokens >= r.num_prompt_tokens
+            and r.num_output_tokens < envs.VLLM_WONDERFUL_FIRST_AUDIO_TOKENS
+            for r in self.running
+        )
+        first_audio_budget = (
+            envs.VLLM_WONDERFUL_FIRST_AUDIO_PREFILL_BUDGET
+            if first_audio_active
+            else 0
+        )
+
         # First, schedule the RUNNING requests.
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
@@ -462,6 +481,26 @@ class Scheduler(SchedulerInterface):
                 req_index += 1
                 continue
 
+            # First-audio throttle (Wonderful): throttle this in-progress
+            # prefill chunk while a pre-audio request is decoding, unless it
+            # has already been deferred for too long (anti-starvation).
+            fa_run_throttle = (
+                first_audio_active
+                and request.is_prefill_chunk
+                and not (
+                    request.first_audio_deferred_since is not None
+                    and self.current_step - request.first_audio_deferred_since
+                    >= envs.VLLM_WONDERFUL_FIRST_AUDIO_MAX_DEFER_STEPS
+                )
+            )
+            if fa_run_throttle and first_audio_budget <= 0:
+                # Defer the chunk; decodes still run to fill this step. Bounded
+                # by the pre-audio window and the MAX_DEFER_STEPS guard above.
+                if request.first_audio_deferred_since is None:
+                    request.first_audio_deferred_since = self.current_step
+                req_index += 1
+                continue
+
             num_new_tokens = (
                 request.num_tokens_with_spec
                 + request.num_output_placeholders
@@ -470,6 +509,11 @@ class Scheduler(SchedulerInterface):
             if 0 < self.scheduler_config.long_prefill_token_threshold < num_new_tokens:
                 num_new_tokens = self.scheduler_config.long_prefill_token_threshold
             num_new_tokens = min(num_new_tokens, token_budget)
+
+            if fa_run_throttle:
+                # First-audio throttle: cap this prefill chunk to the remaining
+                # per-step new-prefill budget (budget > 0 here, so >= 1 token).
+                num_new_tokens = min(num_new_tokens, first_audio_budget)
 
             # Make sure the input position does not exceed the max model len.
             # This is necessary when using spec decoding.
@@ -580,6 +624,11 @@ class Scheduler(SchedulerInterface):
             req_to_new_blocks[request_id] = new_blocks
             num_scheduled_tokens[request_id] = num_new_tokens
             token_budget -= num_new_tokens
+            if first_audio_active and request.is_prefill_chunk:
+                # Charge this prefill chunk against the per-step budget and
+                # clear its anti-starvation timer now that it made progress.
+                first_audio_budget -= num_new_tokens
+                request.first_audio_deferred_since = None
             req_index += 1
 
             # Speculative decode related.
@@ -783,6 +832,21 @@ class Scheduler(SchedulerInterface):
                 new_encoder_compute_budget = encoder_compute_budget
                 pad_spec_decode = False
 
+                # First-audio throttle (Wonderful): is this a NEW prefill
+                # admission (more than a single decode step of work)? If so and
+                # a pre-audio request is decoding, throttle it unless it has
+                # already been deferred for too long (anti-starvation).
+                fa_new_prefill = (
+                    first_audio_active
+                    and not load_kv_async
+                    and num_computed_tokens < request.num_tokens - 1
+                )
+                fa_throttle = fa_new_prefill and not (
+                    request.first_audio_deferred_since is not None
+                    and self.current_step - request.first_audio_deferred_since
+                    >= envs.VLLM_WONDERFUL_FIRST_AUDIO_MAX_DEFER_STEPS
+                )
+
                 if load_kv_async:
                     # KVTransfer: loading remote KV, do not allocate for new work.
                     assert num_external_computed_tokens > 0
@@ -790,6 +854,13 @@ class Scheduler(SchedulerInterface):
                 elif defer_prefills and num_computed_tokens < request.num_tokens - 1:
                     # DP prefill balancing: defer this step's local prefill
                     # compute to a cadence-aligned step.
+                    break
+                elif fa_throttle and first_audio_budget <= 0:
+                    # First-audio throttle: defer NEW prefill admission this
+                    # step so pre-audio decode steps stay fast. FCFS order is
+                    # preserved (we break rather than skip ahead).
+                    if request.first_audio_deferred_since is None:
+                        request.first_audio_deferred_since = self.current_step
                     break
                 else:
                     # Number of tokens to be scheduled.
@@ -830,6 +901,12 @@ class Scheduler(SchedulerInterface):
 
                     num_new_tokens = min(num_new_tokens, token_budget)
                     assert num_new_tokens > 0
+
+                    if fa_throttle:
+                        # First-audio throttle: cap the admitted prefill chunk
+                        # to the remaining per-step new-prefill budget
+                        # (budget > 0 here, so num_new_tokens stays >= 1).
+                        num_new_tokens = min(num_new_tokens, first_audio_budget)
 
                     # Schedule encoder inputs.
                     if request.has_encoder_inputs:
@@ -976,6 +1053,11 @@ class Scheduler(SchedulerInterface):
                 )
                 num_scheduled_tokens[request_id] = num_new_tokens
                 token_budget -= num_new_tokens
+                if fa_new_prefill:
+                    # Charge this new prefill against the per-step budget and
+                    # clear its anti-starvation timer now that it is admitted.
+                    first_audio_budget -= num_new_tokens
+                    request.first_audio_deferred_since = None
                 request.status = RequestStatus.RUNNING
                 request.num_computed_tokens = num_computed_tokens
                 if pad_spec_decode:

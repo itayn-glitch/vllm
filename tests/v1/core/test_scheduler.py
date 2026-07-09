@@ -293,6 +293,147 @@ def test_schedule_prefills_gating(has_running: bool):
     assert any(r.req_id == "new0" for r in output.scheduled_new_reqs)
 
 
+def _make_pre_audio_running_scheduler():
+    """Return a scheduler with one RUNNING request that is still pre-audio
+    (has generated a single output token, < FIRST_AUDIO_TOKENS), plus a new
+    WAITING prefill request `new0` (200-token prompt) not yet scheduled.
+    """
+    scheduler = create_scheduler(max_num_seqs=16, max_num_batched_tokens=8192)
+    (running_req,) = create_requests(num_requests=1, num_tokens=8, req_ids=["run0"])
+    scheduler.add_request(running_req)
+    output = scheduler.schedule()
+    scheduler.update_from_output(
+        output,
+        ModelRunnerOutput(
+            req_ids=["run0"],
+            req_id_to_index={"run0": 0},
+            sampled_token_ids=[[0]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+    # run0 is now decoding but pre-audio: 1 output token, prompt fully computed.
+    assert running_req.num_output_tokens == 1
+    assert running_req.num_computed_tokens >= running_req.num_prompt_tokens
+    (new_req,) = create_requests(num_requests=1, num_tokens=200, req_ids=["new0"])
+    scheduler.add_request(new_req)
+    return scheduler, running_req, new_req
+
+
+def test_first_audio_priority_off_by_default():
+    """With the flag OFF (default), a pre-audio running request does not gate a
+    new prefill: `new0` is admitted fully alongside the running decode."""
+    scheduler, _, _ = _make_pre_audio_running_scheduler()
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens["new0"] == 200
+    assert "run0" in output.num_scheduled_tokens
+
+
+def test_first_audio_priority_defers_new_prefill(monkeypatch):
+    """With the flag ON and prefill budget 0, a new prefill is deferred entirely
+    while a pre-audio request decodes; the running decode keeps running."""
+    monkeypatch.setenv("VLLM_WONDERFUL_FIRST_AUDIO_PRIORITY", "1")
+    monkeypatch.setenv("VLLM_WONDERFUL_FIRST_AUDIO_PREFILL_BUDGET", "0")
+    scheduler, _, new_req = _make_pre_audio_running_scheduler()
+    output = scheduler.schedule()
+    assert "new0" not in output.num_scheduled_tokens
+    assert new_req.status == RequestStatus.WAITING
+    assert "run0" in output.num_scheduled_tokens
+
+
+def test_first_audio_priority_caps_prefill_chunk(monkeypatch):
+    """With the flag ON and a positive prefill budget, a new prefill is admitted
+    but its first chunk is capped to the per-step budget."""
+    monkeypatch.setenv("VLLM_WONDERFUL_FIRST_AUDIO_PRIORITY", "1")
+    monkeypatch.setenv("VLLM_WONDERFUL_FIRST_AUDIO_PREFILL_BUDGET", "64")
+    scheduler, _, _ = _make_pre_audio_running_scheduler()
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens["new0"] == 64
+    assert "run0" in output.num_scheduled_tokens
+
+
+def test_first_audio_priority_starvation_guard(monkeypatch):
+    """A waiting request deferred by the first-audio throttle for more than
+    MAX_DEFER_STEPS is force-admitted even while a request is still pre-audio."""
+    monkeypatch.setenv("VLLM_WONDERFUL_FIRST_AUDIO_PRIORITY", "1")
+    monkeypatch.setenv("VLLM_WONDERFUL_FIRST_AUDIO_PREFILL_BUDGET", "0")
+    monkeypatch.setenv("VLLM_WONDERFUL_FIRST_AUDIO_MAX_DEFER_STEPS", "1")
+    scheduler, _, new_req = _make_pre_audio_running_scheduler()
+    # First throttled step: new0 is deferred and its defer timer starts.
+    output = scheduler.schedule()
+    assert "new0" not in output.num_scheduled_tokens
+    assert new_req.first_audio_deferred_since is not None
+    # Next step: it has now been deferred >= MAX_DEFER_STEPS, so admit it in
+    # full despite run0 still being pre-audio (anti-starvation).
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens["new0"] == 200
+    assert new_req.first_audio_deferred_since is None
+
+
+def test_first_audio_priority_running_chunk_starvation_guard(monkeypatch):
+    """A RUNNING in-progress prefill chunk deferred by the first-audio throttle
+    under continuous pre-audio pressure still progresses within MAX_DEFER_STEPS.
+    """
+    scheduler = create_scheduler(
+        max_num_seqs=16, max_num_batched_tokens=128, max_model_len=1024
+    )
+
+    def decode_step_output(req_ids: list[str], sampled: list[list[int]]):
+        return ModelRunnerOutput(
+            req_ids=req_ids,
+            req_id_to_index={r: i for i, r in enumerate(req_ids)},
+            sampled_token_ids=sampled,
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        )
+
+    # Establish run0 as a decoding request (flag still OFF).
+    (run0,) = create_requests(num_requests=1, num_tokens=8, req_ids=["run0"])
+    scheduler.add_request(run0)
+    output = scheduler.schedule()
+    scheduler.update_from_output(output, decode_step_output(["run0"], [[0]]))
+
+    # Admit long0's first prefill chunk so it becomes RUNNING mid-prefill.
+    (long0,) = create_requests(num_requests=1, num_tokens=300, req_ids=["long0"])
+    scheduler.add_request(long0)
+    output = scheduler.schedule()
+    assert "long0" in output.num_scheduled_tokens
+    scheduler.update_from_output(
+        output, decode_step_output(["run0", "long0"], [[0], []])
+    )
+    assert long0.is_prefill_chunk
+
+    # Continuous pre-audio pressure: run0 stays pre-audio for the whole test
+    # (huge FIRST_AUDIO_TOKENS), full defer (budget 0), small defer bound.
+    monkeypatch.setenv("VLLM_WONDERFUL_FIRST_AUDIO_PRIORITY", "1")
+    monkeypatch.setenv("VLLM_WONDERFUL_FIRST_AUDIO_PREFILL_BUDGET", "0")
+    monkeypatch.setenv("VLLM_WONDERFUL_FIRST_AUDIO_TOKENS", "1000")
+    monkeypatch.setenv("VLLM_WONDERFUL_FIRST_AUDIO_MAX_DEFER_STEPS", "2")
+
+    # Step 1: long0's chunk is deferred and its defer timer starts; run0's
+    # decode still runs.
+    output = scheduler.schedule()
+    assert "long0" not in output.num_scheduled_tokens
+    assert output.num_scheduled_tokens["run0"] == 1
+    assert long0.first_audio_deferred_since is not None
+    scheduler.update_from_output(output, decode_step_output(["run0"], [[0]]))
+
+    # Step 2: deferred for 1 < MAX_DEFER_STEPS steps, still throttled.
+    output = scheduler.schedule()
+    assert "long0" not in output.num_scheduled_tokens
+    scheduler.update_from_output(output, decode_step_output(["run0"], [[0]]))
+
+    # Step 3: deferred for >= MAX_DEFER_STEPS steps; despite run0 still being
+    # pre-audio, the chunk bypasses the throttle and makes progress, and its
+    # timer resets.
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens["long0"] > 0
+    assert output.num_scheduled_tokens["run0"] == 1
+    assert long0.first_audio_deferred_since is None
+
+
 def _setup_remote_kv_resume(num_prompt_tokens: int, matched_tokens: int):
     """Drive a remote-KV request `r2` to the resume point (async load complete)
     while another request `r1` is already decoding, so the step is throttle-
