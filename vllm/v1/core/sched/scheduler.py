@@ -7,6 +7,7 @@ from collections.abc import Iterable
 from dataclasses import replace
 from typing import Any
 
+import vllm.envs as envs
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import VllmConfig
 from vllm.distributed.ec_transfer.ec_connector.base import (
@@ -247,6 +248,19 @@ class Scheduler(SchedulerInterface):
                 # decoding instead of standard next-token sampling, so it has a query
                 # for the last sampled token plus queries for each draft token.
                 self.num_lookahead_tokens = self.num_spec_tokens + 1
+
+        # Adaptive speculative decoding depth (sglang-inspired): drive the
+        # per-step draft depth K from an EMA of the measured draft-token
+        # acceptance rate. Complements the batch-size-based dynamic_sd_lookup
+        # above; both only ever *reduce* K, never exceed the configured
+        # num_speculative_tokens (buffers are sized for the configured max).
+        # Default OFF (VLLM_WONDERFUL_ADAPTIVE_SPEC=0).
+        self.adaptive_spec_enabled = (
+            envs.VLLM_WONDERFUL_ADAPTIVE_SPEC and self.num_spec_tokens > 0
+        )
+        self._adaptive_spec_ema: float | None = None
+        self._adaptive_spec_k = self.num_spec_tokens
+        self._adaptive_spec_steps = 0
 
         # Create the KV cache manager.
         if hash_block_size is None:
@@ -1079,6 +1093,12 @@ class Scheduler(SchedulerInterface):
             num_spec_tokens_to_schedule = self.dynamic_sd_lookup[
                 len(num_scheduled_tokens)
             ]
+        # Adaptive (acceptance-EMA driven) depth. min() so it composes with the
+        # batch-size lookup above and can only reduce K, never exceed it.
+        if self.adaptive_spec_enabled:
+            num_spec_tokens_to_schedule = min(
+                num_spec_tokens_to_schedule, self._adaptive_spec_k
+            )
 
         scheduler_output = SchedulerOutput(
             scheduled_new_reqs=new_reqs_data,
@@ -1812,6 +1832,9 @@ class Scheduler(SchedulerInterface):
                     )
             finished_req_ids.clear()
 
+        if self.adaptive_spec_enabled and spec_decoding_stats is not None:
+            self._update_adaptive_spec_k(spec_decoding_stats)
+
         if (
             stats := self.make_stats(
                 spec_decoding_stats, kv_connector_stats, cudagraph_stats, perf_stats
@@ -2286,6 +2309,48 @@ class Scheduler(SchedulerInterface):
             cudagraph_stats=cudagraph_stats,
             perf_stats=perf_stats,
         )
+
+    def _update_adaptive_spec_k(self, stats: SpecDecodingStats) -> None:
+        """Update the acceptance-rate EMA and pick next-step draft depth K.
+
+        Verification dominates the cost of a spec step, so when acceptance is
+        low a large K wastes verify compute. Tracks a global EMA of the
+        per-step draft-token acceptance rate and maps it to K in {2, 3, 4}:
+        EMA < LO -> 2, EMA > HI -> 4, otherwise 3. K is clamped to the
+        configured num_speculative_tokens (never exceeds it), and is applied
+        to the next step's proposal in ``schedule``.
+
+        Args:
+            stats: Per-step spec-decode stats aggregated across requests.
+        """
+        if stats.num_draft_tokens <= 0:
+            return
+        step_rate = stats.num_accepted_tokens / stats.num_draft_tokens
+        alpha = envs.VLLM_WONDERFUL_ADAPTIVE_SPEC_EMA
+        if self._adaptive_spec_ema is None:
+            self._adaptive_spec_ema = step_rate
+        else:
+            self._adaptive_spec_ema = (
+                alpha * self._adaptive_spec_ema + (1.0 - alpha) * step_rate
+            )
+        ema = self._adaptive_spec_ema
+        if ema < envs.VLLM_WONDERFUL_ADAPTIVE_SPEC_LO:
+            k = 2
+        elif ema > envs.VLLM_WONDERFUL_ADAPTIVE_SPEC_HI:
+            k = 4
+        else:
+            k = 3
+        self._adaptive_spec_k = min(k, self.num_spec_tokens)
+        self._adaptive_spec_steps += 1
+        if self._adaptive_spec_steps % 200 == 0:
+            logger.info(
+                "Adaptive spec decode: acceptance EMA=%.3f -> K=%d "
+                "(step %d, last step_rate=%.3f)",
+                ema,
+                self._adaptive_spec_k,
+                self._adaptive_spec_steps,
+                step_rate,
+            )
 
     def make_spec_decoding_stats(
         self,

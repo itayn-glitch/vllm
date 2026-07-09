@@ -103,6 +103,10 @@ if TYPE_CHECKING:
     VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D: bool = False
     VLLM_WONDERFUL_FLASH_GLOBAL: bool = True
     VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D_ROWS: int = 0
+    VLLM_WONDERFUL_ADAPTIVE_SPEC: bool = False
+    VLLM_WONDERFUL_ADAPTIVE_SPEC_EMA: float = 0.9
+    VLLM_WONDERFUL_ADAPTIVE_SPEC_LO: float = 0.5
+    VLLM_WONDERFUL_ADAPTIVE_SPEC_HI: float = 0.75
     VLLM_GPU_SYNC_CHECK: Literal["warn", "error"] | None = None
     MAX_JOBS: str | None = None
     NVCC_THREADS: str | None = None
@@ -655,6 +659,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D_ROWS": lambda: int(
         os.getenv("VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D_ROWS", "0")
+    ),
+    # Adaptive speculative decoding depth (sglang-inspired): dynamically pick
+    # per-step K in {2,3,4} from an EMA of the measured draft-token acceptance
+    # rate. Never exceeds the configured num_speculative_tokens. Default OFF.
+    "VLLM_WONDERFUL_ADAPTIVE_SPEC": lambda: bool(
+        int(os.getenv("VLLM_WONDERFUL_ADAPTIVE_SPEC", "0"))
+    ),
+    "VLLM_WONDERFUL_ADAPTIVE_SPEC_EMA": lambda: float(
+        os.getenv("VLLM_WONDERFUL_ADAPTIVE_SPEC_EMA", "0.9")
+    ),
+    "VLLM_WONDERFUL_ADAPTIVE_SPEC_LO": lambda: float(
+        os.getenv("VLLM_WONDERFUL_ADAPTIVE_SPEC_LO", "0.5")
+    ),
+    "VLLM_WONDERFUL_ADAPTIVE_SPEC_HI": lambda: float(
+        os.getenv("VLLM_WONDERFUL_ADAPTIVE_SPEC_HI", "0.75")
     ),
     # If set, enable PyTorch's GPU<->CPU synchronization debug mode around
     # the worker's `execute_model` and `sample_tokens` calls. Valid values
