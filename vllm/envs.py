@@ -104,6 +104,7 @@ if TYPE_CHECKING:
     VLLM_WONDERFUL_FLASH_GLOBAL: bool = True
     VLLM_WONDERFUL_FLASH_GLOBAL_MIN_Q: int = 32
     VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D_ROWS: int = 0
+    VLLM_WONDERFUL_SWA_PREFIX_TRIM: bool = False
     VLLM_GPU_SYNC_CHECK: Literal["warn", "error"] | None = None
     MAX_JOBS: str | None = None
     NVCC_THREADS: str | None = None
@@ -659,6 +660,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D_ROWS": lambda: int(
         os.getenv("VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D_ROWS", "0")
+    ),
+    # Exclude deep out-of-window sliding-window (SWA) blocks from the durable
+    # cross-session prefix-cache hash. When on, SWA groups keep their baseline
+    # boundary-window masking (so read-side hits are byte-identical) but unhash
+    # blocks more than one sliding_window behind the prompt boundary -- blocks a
+    # cross-session hit can never reuse. A finished session's residual SWA
+    # prefix is then evicted first instead of occupying LRU tail space as
+    # never-reusable warm cache, shrinking the effective per-session KV
+    # footprint toward the full-attention-only bound and roughly doubling the
+    # prefix-retention knee. Default off; byte-identical when unset.
+    "VLLM_WONDERFUL_SWA_PREFIX_TRIM": lambda: bool(
+        int(os.getenv("VLLM_WONDERFUL_SWA_PREFIX_TRIM", "0"))
     ),
     # If set, enable PyTorch's GPU<->CPU synchronization debug mode around
     # the worker's `execute_model` and `sample_tokens` calls. Valid values

@@ -5,6 +5,7 @@ from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Sequence
 
+from vllm import envs
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import (
@@ -802,6 +803,21 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
 
         mask = [False] * (end_block - start_block)
 
+        # VLLM_WONDERFUL_SWA_PREFIX_TRIM: exclude *deep* out-of-window SWA
+        # blocks from the durable cross-session prefix hash. We keep the
+        # baseline masking (branches 1-2) verbatim -- so the read-side hit
+        # window near the prompt boundary is byte-identical and the hybrid
+        # fixed-point still agrees at the full hit length -- and then unhash
+        # only the blocks that lie more than ``sliding_window`` (plus one
+        # alignment segment of slack) behind the prompt boundary. Those blocks
+        # can never serve a cross-session hit (a hit needs a contiguous window
+        # ending at the boundary), so dropping them from the hash lets a
+        # finished session's residual SWA prefix be evicted first instead of
+        # holding LRU tail space as never-reusable warm cache. This shrinks the
+        # per-session SWA footprint toward the full-attention-only bound and
+        # raises the retention knee, with no change to hit quality.
+        swa_prefix_trim = envs.VLLM_WONDERFUL_SWA_PREFIX_TRIM
+
         # (1) Segment-boundary tails. ``retention_interval``:
         #   None -> dense (a tail at every ``alignment_tokens`` boundary);
         #   0    -> no dense tails (only the replay boundary below);
@@ -814,11 +830,17 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         if segment_tokens is not None:
             per_segment = segment_tokens // block_size
             if need >= per_segment:
-                # Every block is reachable; cache them all.
-                return None
-            for i in range(start_block, end_block):
-                if i >= shift and (i - shift) % per_segment >= per_segment - need:
-                    mask[i - start_block] = True
+                # Every block within a segment is reachable.
+                if swa_prefix_trim:
+                    # Materialize the "cache all" mask so the deep-cutoff below
+                    # can still drop the never-reusable prefix blocks.
+                    mask = [True] * (end_block - start_block)
+                else:
+                    return None
+            else:
+                for i in range(start_block, end_block):
+                    if i >= shift and (i - shift) % per_segment >= per_segment - need:
+                        mask[i - start_block] = True
 
         # (2) Replay-boundary tail. ``get_computed_blocks`` caps hits at
         # ``num_prompt - 1`` (to recompute the last token's logits), so an exact
@@ -832,6 +854,19 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
                 min(end_block, prompt_end_block),
             ):
                 mask[i - start_block] = True
+
+        # (3) SWA_PREFIX_TRIM deep cutoff. Unhash blocks whose token range ends
+        # more than ``sliding_window + alignment_tokens`` before the prompt
+        # boundary; the +alignment slack guarantees the boundary hit window
+        # (which the reader anchors within one aligned segment of the boundary)
+        # is fully retained, so hit behavior is unchanged.
+        if swa_prefix_trim and num_prompt_tokens is not None:
+            keep_from_token = (
+                num_prompt_tokens - kv_cache_spec.sliding_window - alignment_tokens
+            )
+            cutoff_block = max(0, keep_from_token // block_size)
+            for i in range(start_block, min(end_block, cutoff_block)):
+                mask[i - start_block] = False
 
         return mask
 
