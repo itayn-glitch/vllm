@@ -108,6 +108,10 @@ if TYPE_CHECKING:
     VLLM_WONDERFUL_ADAPTIVE_SPEC_EMA: float = 0.9
     VLLM_WONDERFUL_ADAPTIVE_SPEC_LO: float = 0.5
     VLLM_WONDERFUL_ADAPTIVE_SPEC_HI: float = 0.75
+    VLLM_WONDERFUL_FIRST_AUDIO_PRIORITY: bool = False
+    VLLM_WONDERFUL_FIRST_AUDIO_TOKENS: int = 8
+    VLLM_WONDERFUL_FIRST_AUDIO_PREFILL_BUDGET: int = 2048
+    VLLM_WONDERFUL_FIRST_AUDIO_MAX_DEFER_STEPS: int = 50
     VLLM_GPU_SYNC_CHECK: Literal["warn", "error"] | None = None
     MAX_JOBS: str | None = None
     NVCC_THREADS: str | None = None
@@ -678,6 +682,26 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_WONDERFUL_ADAPTIVE_SPEC_HI": lambda: float(
         os.getenv("VLLM_WONDERFUL_ADAPTIVE_SPEC_HI", "0.75")
+    ),
+    # First-audio-aware scheduling: while any RUNNING request is still
+    # decoding toward its first audio tokens, throttle NEW prefill admission
+    # so decode steps stay fast (lower TTFS tail). Default OFF.
+    "VLLM_WONDERFUL_FIRST_AUDIO_PRIORITY": lambda: bool(
+        int(os.getenv("VLLM_WONDERFUL_FIRST_AUDIO_PRIORITY", "0"))
+    ),
+    # A running request with fewer than this many output tokens is "pre-audio".
+    "VLLM_WONDERFUL_FIRST_AUDIO_TOKENS": lambda: int(
+        os.getenv("VLLM_WONDERFUL_FIRST_AUDIO_TOKENS", "8")
+    ),
+    # Max new prefill tokens admitted per step while any pre-audio request is
+    # decoding. 0 = defer all new prefills until no pre-audio request remains.
+    "VLLM_WONDERFUL_FIRST_AUDIO_PREFILL_BUDGET": lambda: int(
+        os.getenv("VLLM_WONDERFUL_FIRST_AUDIO_PREFILL_BUDGET", "2048")
+    ),
+    # Anti-starvation: never defer a waiting request by the first-audio
+    # throttle for more than this many scheduler steps.
+    "VLLM_WONDERFUL_FIRST_AUDIO_MAX_DEFER_STEPS": lambda: int(
+        os.getenv("VLLM_WONDERFUL_FIRST_AUDIO_MAX_DEFER_STEPS", "50")
     ),
     # If set, enable PyTorch's GPU<->CPU synchronization debug mode around
     # the worker's `execute_model` and `sample_tokens` calls. Valid values

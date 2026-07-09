@@ -167,6 +167,11 @@ class Request:
         # True if this request is scheduled as a non-final prefill chunk.
         self.is_prefill_chunk = False
 
+        # Scheduler step at which this WAITING request was first deferred by
+        # the first-audio prefill throttle (Wonderful). None if not deferred.
+        # Used only for the anti-starvation guard; reset on admission.
+        self.first_audio_deferred_since: int | None = None
+
         # The number of NaNs in logits. A value greater than 0
         # indicates that the output is corrupted
         self.num_nans_in_logits = 0
