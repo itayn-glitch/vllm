@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+import vllm.envs
 from vllm.logger import init_logger
 from vllm.sampling_params import SamplingParams
 from vllm.utils.import_utils import LazyLoader
@@ -88,6 +89,7 @@ class GuidanceBackend(StructuredOutputBackend):
     def __post_init__(self):
         self.disable_any_whitespace = (
             self.vllm_config.structured_outputs_config.disable_any_whitespace
+            or vllm.envs.VLLM_WONDERFUL_COMPACT_JSON
         )
         self.disable_additional_properties = (
             self.vllm_config.structured_outputs_config.disable_additional_properties

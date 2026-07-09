@@ -11,6 +11,7 @@ from functools import cached_property
 from openai.types.responses import ToolChoiceFunction
 from pydantic import TypeAdapter, ValidationError
 
+import vllm.envs
 from vllm.entrypoints.chat_utils import (
     get_tool_call_id_type,
     make_tool_call_id,
@@ -39,6 +40,30 @@ from vllm.tool_parsers.streaming import (
 )
 
 logger = init_logger(__name__)
+
+
+def _force_compact_json_schema_formats(node: object) -> None:
+    """Force minimal-whitespace JSON on every JSONSchemaFormat node in a
+    serialized xgrammar StructuralTag (used by the tool-call path).
+
+    xgrammar's structural tag controls JSON whitespace per format via
+    ``max_whitespace_cnt`` (not the ``any_whitespace`` knob used for plain
+    JSON-schema grammars); setting it to 0 forbids inter-token whitespace.
+    Mutates ``node`` in place. Does not descend into the ``json_schema``
+    payload itself to avoid touching the user schema.
+    """
+    if isinstance(node, dict):
+        if node.get("type") == "json_schema":
+            node["max_whitespace_cnt"] = 0
+            for key, value in node.items():
+                if key != "json_schema":
+                    _force_compact_json_schema_formats(value)
+        else:
+            for value in node.values():
+                _force_compact_json_schema_formats(value)
+    elif isinstance(node, list):
+        for item in node:
+            _force_compact_json_schema_formats(item)
 
 
 @dataclass
@@ -539,7 +564,10 @@ class DelegatingParser(Parser):
         if structure_tag is None:
             return request
 
-        structural_tag = json.dumps(structure_tag.model_dump())
+        dumped_structural_tag = structure_tag.model_dump()
+        if vllm.envs.VLLM_WONDERFUL_COMPACT_JSON:
+            _force_compact_json_schema_formats(dumped_structural_tag)
+        structural_tag = json.dumps(dumped_structural_tag)
         request.structured_outputs = StructuredOutputsParams(
             structural_tag=structural_tag,
         )

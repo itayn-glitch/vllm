@@ -37,6 +37,7 @@ class XgrammarBackend(StructuredOutputBackend):
     def __post_init__(self):
         self.disable_any_whitespace = (
             self.vllm_config.structured_outputs_config.disable_any_whitespace
+            or vllm.envs.VLLM_WONDERFUL_COMPACT_JSON
         )
 
         if is_mistral_tokenizer(self.tokenizer):

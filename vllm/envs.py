@@ -112,6 +112,7 @@ if TYPE_CHECKING:
     VLLM_WONDERFUL_FIRST_AUDIO_TOKENS: int = 8
     VLLM_WONDERFUL_FIRST_AUDIO_PREFILL_BUDGET: int = 2048
     VLLM_WONDERFUL_FIRST_AUDIO_MAX_DEFER_STEPS: int = 50
+    VLLM_WONDERFUL_COMPACT_JSON: bool = False
     VLLM_GPU_SYNC_CHECK: Literal["warn", "error"] | None = None
     MAX_JOBS: str | None = None
     NVCC_THREADS: str | None = None
@@ -702,6 +703,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # throttle for more than this many scheduler steps.
     "VLLM_WONDERFUL_FIRST_AUDIO_MAX_DEFER_STEPS": lambda: int(
         os.getenv("VLLM_WONDERFUL_FIRST_AUDIO_MAX_DEFER_STEPS", "50")
+    ),
+    # Force minimal-whitespace JSON for structured/guided JSON-schema output
+    # (tool calls, response_format json_schema). When on, xgrammar/guidance
+    # compile JSON-schema grammars with any_whitespace disabled, so the model
+    # cannot burn decode steps on spaces/newlines between JSON tokens -> fewer
+    # output tokens and faster tool-call completion. Default OFF.
+    "VLLM_WONDERFUL_COMPACT_JSON": lambda: bool(
+        int(os.getenv("VLLM_WONDERFUL_COMPACT_JSON", "0"))
     ),
     # If set, enable PyTorch's GPU<->CPU synchronization debug mode around
     # the worker's `execute_model` and `sample_tokens` calls. Valid values
