@@ -20,6 +20,13 @@ In both modes the tool-call arguments are reassembled/parsed and checked for
 semantic equality across all requests (json.loads equality, ignoring key
 order and whitespace).
 
+Two traffic shapes:
+  - default: a single forced book_trip tool (isolated microbenchmark)
+  - --multi-tool: prod-shaped -- 8 realistic tools (incl. a ~50-property
+    nested CRM schema) with tool_choice="auto" and a prompt that reliably
+    elicits a create_crm_contact call; --force-tool NAME pins one tool.
+    Semantic equality is then checked per tool.
+
 Run against the server twice -- once with the flag OFF and once with it ON
 (VLLM_WONDERFUL_COMPACT_JSON=1) -- to prove "same quality, fewer tokens,
 faster streaming tail".
@@ -110,17 +117,310 @@ PROMPT = (
 )
 
 
-def build_payload(model: str, stream: bool) -> dict:
+def _fn(name: str, description: str, properties: dict, required: list[str]) -> dict:
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": {
+                "type": "object",
+                "properties": properties,
+                "required": required,
+            },
+        },
+    }
+
+
+# A LONG nested CRM-style schema (~50 properties across nested objects/arrays)
+# to exercise prod-shaped grammar compilation and long argument streams.
+_CRM_CONTACT_TOOL = _fn(
+    "create_crm_contact",
+    "Create a full CRM contact record for a newly onboarded customer, "
+    "including identity, contact channels, addresses, company, preferences, "
+    "loyalty, and consent information.",
+    {
+        "identity": {
+            "type": "object",
+            "properties": {
+                "first_name": {"type": "string"},
+                "last_name": {"type": "string"},
+                "middle_name": {"type": "string"},
+                "date_of_birth": {"type": "string"},
+                "gender": {
+                    "type": "string",
+                    "enum": ["female", "male", "other", "undisclosed"],
+                },
+                "language": {"type": "string"},
+                "timezone": {"type": "string"},
+            },
+            "required": ["first_name", "last_name"],
+        },
+        "emails": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "address": {"type": "string"},
+                    "type": {"type": "string", "enum": ["work", "personal"]},
+                    "primary": {"type": "boolean"},
+                    "verified": {"type": "boolean"},
+                },
+                "required": ["address", "type", "primary"],
+            },
+        },
+        "phones": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "number": {"type": "string"},
+                    "type": {
+                        "type": "string",
+                        "enum": ["mobile", "landline", "voip"],
+                    },
+                    "country_code": {"type": "string"},
+                    "extension": {"type": "string"},
+                    "sms_ok": {"type": "boolean"},
+                },
+                "required": ["number", "type", "country_code"],
+            },
+        },
+        "addresses": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "label": {
+                        "type": "string",
+                        "enum": ["billing", "shipping", "home", "office"],
+                    },
+                    "street1": {"type": "string"},
+                    "street2": {"type": "string"},
+                    "city": {"type": "string"},
+                    "state": {"type": "string"},
+                    "postal_code": {"type": "string"},
+                    "country": {"type": "string"},
+                    "is_default": {"type": "boolean"},
+                },
+                "required": ["label", "street1", "city", "country"],
+            },
+        },
+        "company": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "industry": {"type": "string"},
+                "size": {
+                    "type": "string",
+                    "enum": ["1-10", "11-50", "51-200", "201-1000", "1000+"],
+                },
+                "website": {"type": "string"},
+                "job_title": {"type": "string"},
+                "department": {"type": "string"},
+            },
+            "required": ["name"],
+        },
+        "preferences": {
+            "type": "object",
+            "properties": {
+                "marketing_opt_in": {"type": "boolean"},
+                "preferred_channel": {
+                    "type": "string",
+                    "enum": ["email", "sms", "phone", "whatsapp"],
+                },
+                "newsletter_frequency": {
+                    "type": "string",
+                    "enum": ["daily", "weekly", "monthly", "never"],
+                },
+                "do_not_disturb": {
+                    "type": "object",
+                    "properties": {
+                        "start": {"type": "string"},
+                        "end": {"type": "string"},
+                        "timezone": {"type": "string"},
+                    },
+                    "required": ["start", "end"],
+                },
+            },
+            "required": ["marketing_opt_in", "preferred_channel"],
+        },
+        "loyalty": {
+            "type": "object",
+            "properties": {
+                "tier": {
+                    "type": "string",
+                    "enum": ["bronze", "silver", "gold", "platinum"],
+                },
+                "points": {"type": "integer"},
+                "member_since": {"type": "string"},
+                "referral_code": {"type": "string"},
+            },
+            "required": ["tier", "points"],
+        },
+        "consent": {
+            "type": "object",
+            "properties": {
+                "gdpr_accepted": {"type": "boolean"},
+                "terms_version": {"type": "string"},
+                "accepted_at": {"type": "string"},
+            },
+            "required": ["gdpr_accepted", "terms_version"],
+        },
+        "tags": {"type": "array", "items": {"type": "string"}},
+        "notes": {"type": "string"},
+        "source": {
+            "type": "string",
+            "enum": ["phone_call", "web_form", "referral", "import"],
+        },
+    },
+    ["identity", "emails", "phones", "preferences", "consent", "source"],
+)
+
+# Realistic multi-tool catalog (8 tools, varied schema shapes) for
+# prod-shaped --multi-tool runs.
+MULTI_TOOLS = [
+    _CRM_CONTACT_TOOL,
+    TOOL,  # book_trip (nested booking payload)
+    _fn(
+        "get_weather",
+        "Get the current weather and a short forecast for a location.",
+        {
+            "location": {
+                "type": "object",
+                "properties": {
+                    "city": {"type": "string"},
+                    "country": {"type": "string"},
+                },
+                "required": ["city"],
+            },
+            "units": {"type": "string", "enum": ["metric", "imperial"]},
+            "days": {"type": "integer"},
+        },
+        ["location"],
+    ),
+    _fn(
+        "search_flights",
+        "Search for flights between two airports on given dates.",
+        {
+            "origin": {"type": "string"},
+            "destination": {"type": "string"},
+            "depart_date": {"type": "string"},
+            "return_date": {"type": "string"},
+            "passengers": {"type": "integer"},
+            "cabin": {
+                "type": "string",
+                "enum": ["economy", "premium_economy", "business", "first"],
+            },
+            "direct_only": {"type": "boolean"},
+        },
+        ["origin", "destination", "depart_date", "passengers"],
+    ),
+    _fn(
+        "cancel_reservation",
+        "Cancel an existing reservation by its confirmation number.",
+        {
+            "confirmation_number": {"type": "string"},
+            "reason": {
+                "type": "string",
+                "enum": ["customer_request", "schedule_change", "price", "other"],
+            },
+            "refund_to_original_payment": {"type": "boolean"},
+        },
+        ["confirmation_number", "reason"],
+    ),
+    _fn(
+        "update_booking",
+        "Update dates, room type, or guest list on an existing booking.",
+        {
+            "booking_id": {"type": "string"},
+            "new_dates": {
+                "type": "object",
+                "properties": {
+                    "check_in": {"type": "string"},
+                    "check_out": {"type": "string"},
+                },
+                "required": ["check_in", "check_out"],
+            },
+            "room_type": {
+                "type": "string",
+                "enum": ["single", "double", "suite"],
+            },
+            "add_guests": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "age": {"type": "integer"},
+                    },
+                    "required": ["name"],
+                },
+            },
+        },
+        ["booking_id"],
+    ),
+    _fn(
+        "send_confirmation_email",
+        "Send a confirmation email for a completed action.",
+        {
+            "to": {"type": "string"},
+            "template": {
+                "type": "string",
+                "enum": ["booking_confirmed", "cancellation", "profile_created"],
+            },
+            "cc": {"type": "array", "items": {"type": "string"}},
+            "include_invoice": {"type": "boolean"},
+        },
+        ["to", "template"],
+    ),
+    _fn(
+        "get_exchange_rate",
+        "Get the exchange rate between two currencies.",
+        {
+            "base_currency": {"type": "string"},
+            "quote_currency": {"type": "string"},
+            "amount": {"type": "number"},
+        },
+        ["base_currency", "quote_currency"],
+    ),
+]
+
+# Prompt that reliably elicits a create_crm_contact call under
+# tool_choice="auto": it names the action and supplies every required field.
+MULTI_PROMPT = (
+    "A new customer just finished onboarding on a phone call. Create a CRM "
+    "contact for her now with exactly these details. Name: Dana Levi, born "
+    "1990-05-12, speaks Hebrew, timezone Asia/Jerusalem. Work email "
+    "dana.levi@acme.example (primary, verified); personal email "
+    "dana@example.com (not primary, not verified). Mobile phone +972 "
+    "521234567 (country code +972), SMS ok. Billing address: 12 Herzl St, "
+    "Tel Aviv, Israel (default). She works at Acme Robotics (industry "
+    "manufacturing, size 51-200) as Head of Operations. She opted in to "
+    "marketing, prefers WhatsApp, wants a monthly newsletter, and asked not "
+    "to be disturbed between 21:00 and 08:00 Asia/Jerusalem time. Loyalty: "
+    "gold tier, 1200 points. She accepted GDPR terms version 2.3. Tag her "
+    "as vip and manufacturing. Source: phone_call."
+)
+
+
+def build_payload(
+    model: str,
+    stream: bool,
+    prompt: str = PROMPT,
+    tools: list[dict] | None = None,
+    tool_choice: str | dict | None = None,
+    max_tokens: int = 512,
+) -> dict:
     payload = {
         "model": model,
-        "messages": [{"role": "user", "content": PROMPT}],
-        "tools": [TOOL],
-        "tool_choice": {
-            "type": "function",
-            "function": {"name": "book_trip"},
-        },
+        "messages": [{"role": "user", "content": prompt}],
+        "tools": tools if tools is not None else [TOOL],
+        "tool_choice": tool_choice
+        if tool_choice is not None
+        else {"type": "function", "function": {"name": "book_trip"}},
         "temperature": 0.0,
-        "max_tokens": 512,
+        "max_tokens": max_tokens,
         "stream": stream,
     }
     if stream:
@@ -178,11 +478,16 @@ class StreamResult:
     tool_call_deltas: list[list[dict]] = field(default_factory=list)
 
     @property
-    def arguments(self) -> dict:
+    def first_call(self) -> tuple[str | None, dict]:
+        """(tool name, parsed arguments) of the first reassembled tool call."""
         calls = reassemble_tool_calls(self.tool_call_deltas)
         if not calls:
             raise ValueError("stream contained no tool-call deltas")
-        return json.loads(calls[0]["arguments"])
+        return calls[0]["name"], json.loads(calls[0]["arguments"])
+
+    @property
+    def arguments(self) -> dict:
+        return self.first_call[1]
 
 
 def iter_sse_data(resp) -> Iterator[dict]:
@@ -224,12 +529,14 @@ def stream_request(base_url: str, payload: dict, timeout: float) -> StreamResult
     return result
 
 
-def extract_tool_args_nonstream(resp: dict) -> dict:
+def extract_tool_call_nonstream(resp: dict) -> tuple[str | None, dict]:
+    """(tool name, parsed arguments) of the first tool call in a response."""
     msg = resp["choices"][0]["message"]
     tool_calls = msg.get("tool_calls") or []
     if not tool_calls:
         raise ValueError("response contained no tool_calls: " + json.dumps(msg)[:500])
-    return json.loads(tool_calls[0]["function"]["arguments"])
+    fn = tool_calls[0]["function"]
+    return fn.get("name"), json.loads(fn["arguments"])
 
 
 def canonical(obj) -> str:
@@ -277,11 +584,31 @@ def self_test() -> int:
                  "destination": {"country": "France", "city": "Paris"}}
     assert canonical(json.loads(calls[0]["arguments"])) == canonical(reordered)
 
-    # StreamResult.arguments uses the same reassembly path.
+    # StreamResult.first_call/.arguments use the same reassembly path.
     res = StreamResult(tool_call_deltas=deltas)
     assert res.arguments == json.loads(args_json)
+    assert res.first_call == ("book_trip", json.loads(args_json))
 
-    print("self-test OK: reassembly + semantic-equality paths verified")
+    # The multi-tool catalog must be well-formed, with a genuinely long
+    # nested schema in the mix.
+    names = [t["function"]["name"] for t in MULTI_TOOLS]
+    assert len(names) == len(set(names)) and len(names) >= 6, names
+
+    def count_props(schema: object) -> int:
+        if not isinstance(schema, dict):
+            return 0
+        n = len(schema.get("properties", {})) if isinstance(
+            schema.get("properties"), dict
+        ) else 0
+        return n + sum(count_props(v) for v in schema.values())
+
+    crm_props = count_props(_CRM_CONTACT_TOOL["function"]["parameters"])
+    assert crm_props >= 40, f"CRM schema has only {crm_props} properties"
+
+    print(
+        "self-test OK: reassembly + semantic-equality paths verified; "
+        f"{len(names)} multi-tools, CRM schema has {crm_props} properties"
+    )
     return 0
 
 
@@ -299,6 +626,19 @@ def main() -> int:
         action="store_true",
         help="use non-streaming requests (default is streaming)",
     )
+    ap.add_argument(
+        "--multi-tool",
+        action="store_true",
+        help="prod-shaped mode: 8 tools (incl. a ~50-property CRM schema) "
+        "with tool_choice=auto instead of a single forced tool",
+    )
+    ap.add_argument(
+        "--force-tool",
+        default=None,
+        metavar="NAME",
+        help="in --multi-tool mode, pin tool_choice to this function name "
+        "instead of auto",
+    )
     ap.add_argument("--timeout", type=float, default=120.0)
     ap.add_argument(
         "--self-test",
@@ -311,6 +651,15 @@ def main() -> int:
         return self_test()
     if not args.base_url:
         ap.error("--base-url is required (or use --self-test)")
+    if args.force_tool and not args.multi_tool:
+        ap.error("--force-tool requires --multi-tool")
+    if args.multi_tool and args.force_tool:
+        tool_names = {t["function"]["name"] for t in MULTI_TOOLS}
+        if args.force_tool not in tool_names:
+            ap.error(
+                f"--force-tool {args.force_tool!r} not in catalog: "
+                f"{sorted(tool_names)}"
+            )
 
     model = args.model
     if model is None:
@@ -324,21 +673,36 @@ def main() -> int:
         print(f"auto-detected model: {model}")
 
     streaming = not args.no_stream
-    payload = build_payload(model, stream=streaming)
+    if args.multi_tool:
+        tool_choice: str | dict = (
+            {"type": "function", "function": {"name": args.force_tool}}
+            if args.force_tool
+            else "auto"
+        )
+        payload = build_payload(
+            model,
+            stream=streaming,
+            prompt=MULTI_PROMPT,
+            tools=MULTI_TOOLS,
+            tool_choice=tool_choice,
+            max_tokens=1024,
+        )
+    else:
+        payload = build_payload(model, stream=streaming)
 
     tokens: list[int] = []
     latencies: list[float] = []
     first_deltas: list[float] = []
     args_completes: list[float] = []
     chunk_counts: list[int] = []
-    canon_forms: list[str] = []
-    first_args = None
+    canon_by_tool: dict[str, list[str]] = {}
+    first_args_by_tool: dict[str, dict] = {}
 
     for i in range(args.n):
         try:
             if streaming:
                 res = stream_request(args.base_url, payload, args.timeout)
-                parsed = res.arguments
+                name, parsed = res.first_call
                 ct = res.completion_tokens
                 latencies.append(res.total_time)
                 chunk_counts.append(res.num_chunks)
@@ -347,7 +711,7 @@ def main() -> int:
                 if res.args_complete_time is not None:
                     args_completes.append(res.args_complete_time)
                 line = (
-                    f"req {i:>3}: tokens={ct} "
+                    f"req {i:>3}: tool={name} tokens={ct} "
                     f"first_delta={_fmt_t(res.first_tool_delta_time)} "
                     f"args_done={_fmt_t(res.args_complete_time)} "
                     f"total={res.total_time:.3f}s chunks={res.num_chunks}"
@@ -356,10 +720,10 @@ def main() -> int:
                 t0 = time.perf_counter()
                 resp = post(args.base_url, payload, args.timeout)
                 dt = time.perf_counter() - t0
-                parsed = extract_tool_args_nonstream(resp)
+                name, parsed = extract_tool_call_nonstream(resp)
                 ct = resp.get("usage", {}).get("completion_tokens")
                 latencies.append(dt)
-                line = f"req {i:>3}: tokens={ct} latency={dt:.3f}s"
+                line = f"req {i:>3}: tool={name} tokens={ct} latency={dt:.3f}s"
         except urllib.error.HTTPError as e:
             print(f"request {i} HTTP {e.code}: {e.read().decode('utf-8')[:500]}")
             return 1
@@ -367,20 +731,23 @@ def main() -> int:
             print(f"request {i}: {e}")
             return 1
 
-        if first_args is None:
-            first_args = parsed
+        name = name or "<unnamed>"
+        first_args_by_tool.setdefault(name, parsed)
         tokens.append(ct if ct is not None else -1)
-        canon_forms.append(canonical(parsed))
-        print(f"{line} args_ok={canonical(parsed) == canonical(first_args)}")
+        canon_by_tool.setdefault(name, []).append(canonical(parsed))
+        args_ok = canonical(parsed) == canonical(first_args_by_tool[name])
+        print(f"{line} args_ok={args_ok}")
 
     n = len(latencies)
     valid_tokens = [t for t in tokens if t >= 0]
     mean_tokens = sum(valid_tokens) / max(1, len(valid_tokens))
-    unique = sorted(set(canon_forms))
-    all_same = len(unique) == 1
+    all_same = all(len(set(forms)) == 1 for forms in canon_by_tool.values())
 
     print("\n=== summary ===")
     print(f"mode:               {'streaming' if streaming else 'non-streaming'}")
+    if args.multi_tool:
+        choice = args.force_tool or "auto"
+        print(f"tools:              {len(MULTI_TOOLS)} (tool_choice={choice})")
     print(f"requests:           {n}")
     print(f"mean tokens:        {mean_tokens:.2f}")
     print(f"min/max tokens:     {min(tokens)}/{max(tokens)}")
@@ -393,19 +760,23 @@ def main() -> int:
                 f"delta chunks:       mean={statistics.mean(chunk_counts):.1f} "
                 f"p50={statistics.median(chunk_counts):.1f}"
             )
-    print(
-        f"semantic match:     {'ALL IDENTICAL' if all_same else 'MISMATCH'} "
-        f"({len(unique)} distinct arg set(s))"
-    )
-    if not all_same:
-        print("distinct tool-call argument sets:")
-        for u in unique:
-            print("  " + u)
-    print("\nsample tool-call arguments:")
-    print("  " + json.dumps(first_args, indent=2).replace("\n", "\n  "))
+    print("per-tool semantic match:")
+    for name in sorted(canon_by_tool):
+        forms = canon_by_tool[name]
+        unique = sorted(set(forms))
+        verdict = "IDENTICAL" if len(unique) == 1 else "MISMATCH"
+        print(f"  {name}: {len(forms)} call(s), {len(unique)} distinct -> {verdict}")
+        if len(unique) > 1:
+            for u in unique:
+                print("    " + u)
+    print(f"overall:            {'ALL IDENTICAL' if all_same else 'MISMATCH'}")
+    for name in sorted(first_args_by_tool):
+        print(f"\nsample arguments for {name}:")
+        sample = json.dumps(first_args_by_tool[name], indent=2)
+        print("  " + sample.replace("\n", "\n  "))
 
-    # Exit non-zero if the arguments were not semantically identical, so the
-    # A/B harness can flag a quality regression.
+    # Exit non-zero if any tool's arguments were not semantically identical,
+    # so the A/B harness can flag a quality regression.
     return 0 if all_same else 3
 
 
