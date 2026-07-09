@@ -102,6 +102,7 @@ if TYPE_CHECKING:
     VLLM_WONDERFUL_TRITON_ATTN_DECODE_NUM_WARPS: int | None = None
     VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D: bool = False
     VLLM_WONDERFUL_FLASH_GLOBAL: bool = True
+    VLLM_WONDERFUL_FLASH_GLOBAL_MIN_Q: int = 32
     VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D_ROWS: int = 0
     VLLM_GPU_SYNC_CHECK: Literal["warn", "error"] | None = None
     MAX_JOBS: str | None = None
@@ -652,6 +653,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_WONDERFUL_FLASH_GLOBAL": lambda: bool(
         int(os.getenv("VLLM_WONDERFUL_FLASH_GLOBAL", "1"))
+    ),
+    "VLLM_WONDERFUL_FLASH_GLOBAL_MIN_Q": lambda: int(
+        os.getenv("VLLM_WONDERFUL_FLASH_GLOBAL_MIN_Q", "32")
     ),
     "VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D_ROWS": lambda: int(
         os.getenv("VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D_ROWS", "0")

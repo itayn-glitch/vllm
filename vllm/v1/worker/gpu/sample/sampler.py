@@ -187,6 +187,17 @@ class Sampler:
             return False
         return True
 
+    def is_greedy_step(self, input_batch: InputBatch) -> bool:
+        """Step-level greedy eligibility, matching the predicate the (rejection)
+        sampler uses to take its greedy fast path. Used by the softcap-skip
+        optimization to decide whether the pre-argmax softcap can be dropped.
+        """
+        idx_mapping_np = input_batch.idx_mapping_np
+        return_logprobs = (
+            self.sampling_states.max_num_logprobs(idx_mapping_np) != NO_LOGPROBS
+        )
+        return self.is_greedy_fastpath_eligible(idx_mapping_np, return_logprobs)
+
     def apply_sampling_params(
         self,
         logits: torch.Tensor,

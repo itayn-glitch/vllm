@@ -2,6 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """A layer that compute logits from hidden_stats."""
 
+import contextlib
+import os
+import threading
+
 import torch
 
 from vllm.distributed import (
@@ -12,6 +16,38 @@ from vllm.distributed import (
 from vllm.model_executor.custom_op import PluggableLayer
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from vllm.platforms import current_platform
+
+# --- Wonderful: greedy verify softcap skip (optimization #3) ---------------
+# For pure-greedy decode, argmax(softcap(x)) == argmax(x) because Gemma's
+# final-logit softcap  c*tanh(x/c)  is strictly increasing (monotonic). So the
+# full-vocab tanh over ~262k logits per step is wasted work before argmax.
+# When VLLM_WONDERFUL_GREEDY_SKIP_SOFTCAP=1 (default OFF) AND the current step
+# is provably greedy for every request (set via `greedy_skip_softcap(...)` from
+# the sampler-aware call site), we skip the tanh. Sampled (temp>0) requests are
+# never affected: the context flag is only enabled for greedy-eligible steps.
+_GREEDY_SKIP_SOFTCAP = os.getenv("VLLM_WONDERFUL_GREEDY_SKIP_SOFTCAP", "0") == "1"
+_skip_softcap_state = threading.local()
+
+
+def _should_skip_softcap() -> bool:
+    """True iff the env flag is set and the enclosing step opted in."""
+    return _GREEDY_SKIP_SOFTCAP and getattr(_skip_softcap_state, "skip", False)
+
+
+@contextlib.contextmanager
+def greedy_skip_softcap(enabled: bool):
+    """Mark the enclosed logits computation as greedy softcap-skippable.
+
+    A no-op unless VLLM_WONDERFUL_GREEDY_SKIP_SOFTCAP=1. The caller must pass
+    `enabled=True` only when every request in the step is greedy with no
+    logprobs (i.e. the softcap cannot change any observable output).
+    """
+    prev = getattr(_skip_softcap_state, "skip", False)
+    _skip_softcap_state.skip = bool(enabled) and _GREEDY_SKIP_SOFTCAP
+    try:
+        yield
+    finally:
+        _skip_softcap_state.skip = prev
 
 
 # --8<-- [start:logits_processor]
@@ -63,7 +99,11 @@ class LogitsProcessor(PluggableLayer):
             # Get the logits for the next tokens.
             logits = self._get_logits(hidden_states, lm_head, embedding_bias)
         if logits is not None:
-            if self.soft_cap is not None:
+            # Skip the full-vocab tanh softcap on the greedy verify path:
+            # argmax is invariant under the strictly-increasing softcap, so for
+            # a provably-greedy step (no logprobs) this elementwise pass over
+            # [num_logits, vocab] is wasted work. Gated by env flag + context.
+            if self.soft_cap is not None and not _should_skip_softcap():
                 logits = logits / self.soft_cap
                 logits = torch.tanh(logits)
                 logits = logits * self.soft_cap
@@ -123,7 +163,9 @@ class LogitsProcessor(PluggableLayer):
         tp_size = get_tensor_model_parallel_world_size()
 
         logits = lm_head.quant_method.apply(lm_head, hidden_states, bias=embedding_bias)
-        if self.soft_cap is not None:
+        # This path only ever returns argmax token ids, so the monotonic
+        # softcap can never change the result; skip it when opted in.
+        if self.soft_cap is not None and not _GREEDY_SKIP_SOFTCAP:
             logits = torch.tanh(logits / self.soft_cap) * self.soft_cap
         if self.scale != 1.0:
             logits = logits * self.scale

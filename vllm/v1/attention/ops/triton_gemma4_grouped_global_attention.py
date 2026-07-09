@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import os
+
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.ops.triton_unified_attention import reduce_segments
@@ -158,10 +160,33 @@ def gemma4_grouped_global_decode_attention(
 ) -> bool:
     if q.shape[0] > 16:
         return False
-    if q.shape[2] != 512 or q.shape[1] != 32 or k.shape[2] != 4:
+    if q.shape[2] != 512:
         return False
-    if q.shape[1] % k.shape[2] != 0:
-        return False
+    # Head-count guard.
+    #
+    # Default (VLLM_WONDERFUL_DRAFT_GROUPED=0): keep the exact (32 q-heads,
+    # 4 kv-heads) allowlist so the shipped target global-decode path is
+    # byte-identical.
+    #
+    # Env-gated widening (VLLM_WONDERFUL_DRAFT_GROUPED=1): admit the MTP
+    # drafter's q=1 global attention over the shared ~11k target KV. The
+    # segment kernel is generic in head counts (NUM_Q_HEADS / Q_PER_KV are
+    # constexprs, JIT-specialized per shape), so we only require a
+    # GQA-divisible layout with a power-of-two Q_PER_KV -- tl.arange(0,
+    # Q_PER_KV) needs a pow2 length. head_dim is already pinned to 512 above.
+    # Lossless caveats are unchanged from the target path (split-KV reduction
+    # order is not bit-exact; bf16 argmax near-ties can flip).
+    if os.getenv("VLLM_WONDERFUL_DRAFT_GROUPED", "0") == "1":
+        if k.shape[2] < 1 or q.shape[1] % k.shape[2] != 0:
+            return False
+        q_per_kv_chk = q.shape[1] // k.shape[2]
+        if q_per_kv_chk < 1 or (q_per_kv_chk & (q_per_kv_chk - 1)) != 0:
+            return False
+    else:
+        if q.shape[1] != 32 or k.shape[2] != 4:
+            return False
+        if q.shape[1] % k.shape[2] != 0:
+            return False
     if window_size != (-1, -1) or k.shape[1] not in (16, 32):
         return False
     if k.shape[0] < 1024:

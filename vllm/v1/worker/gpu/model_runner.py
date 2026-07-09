@@ -95,6 +95,7 @@ from vllm.v1.worker.gpu.lora_utils import (
     get_num_active_loras_for_dispatch,
 )
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
+from vllm.model_executor.layers.logits_processor import greedy_skip_softcap
 from vllm.v1.worker.gpu.mm.lora import set_active_mm_loras
 from vllm.v1.worker.gpu.model_states import init_model_state
 from vllm.v1.worker.gpu.pool.pooling_runner import PoolingRunner
@@ -1108,7 +1109,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     ) -> tuple[SamplerOutput, torch.Tensor, torch.Tensor]:
         sample_hidden_states = hidden_states[input_batch.logits_indices]
         timing_start = self._wonderful_timing_start()
-        logits = self.model.compute_logits(sample_hidden_states)
+        # Wonderful opt #3: for a provably-greedy step, drop the monotonic
+        # full-vocab softcap before argmax (no-op unless the env flag is set).
+        skip_softcap = self.sampler is not None and self.sampler.is_greedy_step(
+            input_batch
+        )
+        with greedy_skip_softcap(skip_softcap):
+            logits = self.model.compute_logits(sample_hidden_states)
         self._wonderful_timing_sync_log(
             "sample_compute_logits",
             timing_start,

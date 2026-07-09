@@ -34,6 +34,325 @@ def _wonderful_warmup_sprint_decode_batch_sizes() -> list[int]:
     return [int(raw_size) for raw_size in raw_sizes.split(",") if raw_size.strip()]
 
 
+# Default long-prefill warmup length (~11k tokens), matching prod prompt size so
+# the first real request never JIT-compiles long-seq prefill kernels.
+_WONDERFUL_LONG_WARMUP_DEFAULT_TOKENS = 11264
+
+
+def _wonderful_long_warmup() -> bool:
+    """Master gate for the Wonderful long-prefill + greedy MTP warmup passes.
+
+    DEFAULT OFF. Enabled with ``VLLM_WONDERFUL_LONG_WARMUP=1``. When on, warmup
+    force-JITs the long (~11k-token) prefill kernels and the greedy MTP
+    draft/verify decode kernels (q=1 and q=decode_query_len) across the CUDA
+    graph capture buckets, so the first real request pays zero Triton-JIT.
+    """
+    return bool(int(os.getenv("VLLM_WONDERFUL_LONG_WARMUP", "0")))
+
+
+def _wonderful_long_warmup_prefill_tokens() -> int:
+    """Prompt length (tokens) for the long-prefill warmup pass."""
+    return int(
+        os.getenv(
+            "VLLM_WONDERFUL_LONG_WARMUP_TOKENS",
+            str(_WONDERFUL_LONG_WARMUP_DEFAULT_TOKENS),
+        )
+    )
+
+
+def _warmup_group_block_count(num_tokens: int, spec: Any) -> int:
+    """Per-request block count for a KV cache group (mirrors the closure in
+    ``warmup_kernels``, incl. Mamba align-mode reservation)."""
+    num_blocks = cdiv(num_tokens, spec.block_size)
+    if isinstance(spec, MambaSpec) and spec.mamba_cache_mode == "align":
+        num_blocks += spec.num_speculative_blocks
+    return num_blocks
+
+
+def _long_warmup_capture_batch_sizes(model_runner: GPUModelRunner) -> list[int]:
+    """Batch sizes (num_reqs) to warm the greedy MTP decode path for.
+
+    Derived from the uniform-decode CUDA graph capture buckets: a captured
+    ``num_tokens`` bucket corresponds to ``num_tokens // decode_query_len``
+    requests. Always includes 1 and ``max_num_reqs`` so both the small-batch
+    (c1) and full-batch (c8) verify shapes are covered before serving.
+    """
+    decode_query_len = max(1, model_runner.decode_query_len)
+    max_num_reqs = model_runner.max_num_reqs
+    capture_sizes = model_runner.compilation_config.cudagraph_capture_sizes or []
+
+    batch_sizes: set[int] = {1, max_num_reqs}
+    for size in capture_sizes:
+        if size % decode_query_len == 0:
+            num_reqs = size // decode_query_len
+            if 1 <= num_reqs <= max_num_reqs:
+                batch_sizes.add(num_reqs)
+    return sorted(b for b in batch_sizes if b >= 1)
+
+
+def run_long_prefill_warmup(
+    model_runner: GPUModelRunner,
+    worker_execute_model: Callable[[SchedulerOutput], Any],
+    worker_sample_tokens: Callable[[GrammarOutput | None], Any],
+    num_prompt_tokens: int,
+) -> bool:
+    """Warm the long-sequence prefill kernels with a single request.
+
+    Runs a ~``num_prompt_tokens``-token prefill for one request, chunked to fit
+    ``max_num_batched_tokens`` (exercising the chunked-prefill path exactly as
+    prod does). This forces Triton-JIT of the long-seq prefill / sliding-prefill
+    specializations and ``reduce_segments`` at realistic segment counts before
+    the JIT monitor arms. KV-block availability is guarded; on shortage the
+    prompt is capped (or the pass skipped).
+    """
+    if model_runner.is_pooling_model:
+        return False
+
+    kv_cache_groups = model_runner.kv_cache_config.kv_cache_groups
+    num_kv_cache_groups = len(kv_cache_groups)
+    kv_cache_specs = [g.kv_cache_spec for g in kv_cache_groups]
+
+    max_batched = model_runner.scheduler_config.max_num_batched_tokens
+    num_prompt_tokens = max(3, min(num_prompt_tokens, max_batched * 32))
+
+    # Cap the prompt to the KV blocks actually available (reserve null block 0).
+    available_blocks = model_runner.kv_cache_config.num_blocks - 1
+    min_block_size = min(s.block_size for s in kv_cache_specs)
+    # Upper bound on tokens whose blocks (summed over groups) fit in the cache.
+    while num_prompt_tokens >= 3:
+        block_counts = [
+            _warmup_group_block_count(num_prompt_tokens, s) for s in kv_cache_specs
+        ]
+        if sum(block_counts) <= available_blocks:
+            break
+        # Shrink by roughly the overflow, at least one block worth of tokens.
+        num_prompt_tokens -= max(min_block_size, min_block_size * num_kv_cache_groups)
+    if num_prompt_tokens < 3:
+        logger.warning(
+            "Skipping Wonderful long-prefill warmup: not enough KV blocks "
+            "(%d available).",
+            available_blocks,
+        )
+        return False
+
+    prefill_block_counts = [
+        _warmup_group_block_count(num_prompt_tokens, s) for s in kv_cache_specs
+    ]
+
+    req_id = "_wonderful_long_prefill_"
+    prompt_token_ids = list(range(num_prompt_tokens))
+    sampling_params = SamplingParams(max_tokens=2, temperature=0.0)
+
+    next_block_id = 1
+
+    def _alloc_blocks(num_blocks: int) -> list[int]:
+        nonlocal next_block_id
+        block_ids = list(range(next_block_id, next_block_id + num_blocks))
+        next_block_id += num_blocks
+        return block_ids
+
+    block_ids = tuple(_alloc_blocks(n) for n in prefill_block_counts)
+
+    chunk_size = min(num_prompt_tokens, max_batched)
+    logger.info(
+        "Warming Wonderful long-prefill path: %d tokens in chunks of %d.",
+        num_prompt_tokens,
+        chunk_size,
+    )
+
+    # First chunk: schedule the request as new (num_computed_tokens=0). All
+    # blocks are pre-allocated so subsequent chunks need no new blocks.
+    new_req = NewRequestData(
+        req_id=req_id,
+        prompt_token_ids=prompt_token_ids,
+        mm_features=[],
+        sampling_params=sampling_params,
+        pooling_params=None,
+        block_ids=block_ids,
+        num_computed_tokens=0,
+        lora_request=None,
+        prefill_token_ids=prompt_token_ids,
+    )
+    first_chunk = min(chunk_size, num_prompt_tokens)
+    first_output = SchedulerOutput.make_empty()
+    first_output.scheduled_new_reqs = [new_req]
+    first_output.num_scheduled_tokens = {req_id: first_chunk}
+    first_output.total_num_scheduled_tokens = first_chunk
+    first_output.num_common_prefix_blocks = [0] * num_kv_cache_groups
+    worker_execute_model(first_output)
+    worker_sample_tokens(None)
+
+    computed = first_chunk
+    while computed < num_prompt_tokens:
+        this_chunk = min(chunk_size, num_prompt_tokens - computed)
+        cached = CachedRequestData.make_empty()
+        cached.req_ids = [req_id]
+        cached.num_computed_tokens = [computed]
+        # Still in the prefill (context) phase until the whole prompt is done.
+        cached.num_output_tokens = [0]
+        cached.new_block_ids = [None]
+
+        chunk_output = SchedulerOutput.make_empty()
+        chunk_output.scheduled_cached_reqs = cached
+        chunk_output.num_scheduled_tokens = {req_id: this_chunk}
+        chunk_output.total_num_scheduled_tokens = this_chunk
+        chunk_output.num_common_prefix_blocks = [0] * num_kv_cache_groups
+        worker_execute_model(chunk_output)
+        worker_sample_tokens(None)
+        computed += this_chunk
+
+    cleanup_output = SchedulerOutput.make_empty()
+    cleanup_output.finished_req_ids = {req_id}
+    worker_execute_model(cleanup_output)
+    return True
+
+
+def run_greedy_mtp_decode_warmup(
+    model_runner: GPUModelRunner,
+    worker_execute_model: Callable[[SchedulerOutput], Any],
+    worker_sample_tokens: Callable[[GrammarOutput | None], Any],
+    batch_sizes: list[int],
+) -> bool:
+    """Warm the greedy (temperature=0.0) MTP draft/verify decode kernels.
+
+    ``for_sampler_warmup`` uses temperature=0.9, so the greedy fast-path
+    (``Sampler.is_greedy_fastpath_eligible`` and the greedy branch of the
+    rejection sampler) is otherwise never JIT'd before serving. For each capture
+    bucket this prefills ``batch_size`` requests then runs a q=decode_query_len
+    spec-decode verify step and a q=1 decode step, all greedy.
+    """
+    if model_runner.is_pooling_model:
+        return False
+
+    num_spec_steps = model_runner.num_speculative_steps
+    decode_query_len = model_runner.decode_query_len
+    prompt_len = decode_query_len + 1
+    decode_len = prompt_len + decode_query_len
+
+    kv_cache_groups = model_runner.kv_cache_config.kv_cache_groups
+    num_kv_cache_groups = len(kv_cache_groups)
+    kv_cache_specs = [g.kv_cache_spec for g in kv_cache_groups]
+
+    prefill_block_counts = [
+        _warmup_group_block_count(prompt_len, s) for s in kv_cache_specs
+    ]
+    decode_block_counts = [
+        _warmup_group_block_count(decode_len, s) for s in kv_cache_specs
+    ]
+    decode_block_deltas = [
+        d - p for d, p in zip(decode_block_counts, prefill_block_counts)
+    ]
+    q1_block_counts = [
+        _warmup_group_block_count(decode_len + 1, s) for s in kv_cache_specs
+    ]
+    q1_block_deltas = [q - d for q, d in zip(q1_block_counts, decode_block_counts)]
+    max_blocks_per_req = sum(q1_block_counts)
+
+    available_blocks = model_runner.kv_cache_config.num_blocks - 1
+    max_reqs_by_mem = max(1, available_blocks // max(1, max_blocks_per_req))
+
+    sampling_params = SamplingParams(max_tokens=decode_query_len + 2, temperature=0.0)
+
+    warmed_any = False
+    for batch_size in batch_sizes:
+        if batch_size > max_reqs_by_mem:
+            logger.warning(
+                "Skipping Wonderful greedy MTP warmup for batch_size=%d "
+                "(only %d fit in KV cache).",
+                batch_size,
+                max_reqs_by_mem,
+            )
+            continue
+
+        req_ids = [f"_wonderful_greedy_{batch_size}_{i}_" for i in range(batch_size)]
+        next_block_id = 1
+
+        def _alloc_blocks(num_blocks: int) -> list[int]:
+            nonlocal next_block_id
+            block_ids = list(range(next_block_id, next_block_id + num_blocks))
+            next_block_id += num_blocks
+            return block_ids
+
+        logger.info(
+            "Warming Wonderful greedy MTP decode (q=1 and q=%d) for batch_size=%d.",
+            decode_query_len,
+            batch_size,
+        )
+
+        # Step 1: greedy prefill of `batch_size` requests.
+        new_reqs = [
+            NewRequestData(
+                req_id=req_ids[i],
+                prompt_token_ids=list(range(prompt_len)),
+                mm_features=[],
+                sampling_params=sampling_params,
+                pooling_params=None,
+                block_ids=tuple(_alloc_blocks(n) for n in prefill_block_counts),
+                num_computed_tokens=0,
+                lora_request=None,
+                prefill_token_ids=list(range(prompt_len)),
+            )
+            for i in range(batch_size)
+        ]
+        prefill_output = SchedulerOutput.make_empty()
+        prefill_output.scheduled_new_reqs = new_reqs
+        prefill_output.num_scheduled_tokens = {rid: prompt_len for rid in req_ids}
+        prefill_output.total_num_scheduled_tokens = prompt_len * batch_size
+        prefill_output.num_common_prefix_blocks = [0] * num_kv_cache_groups
+        worker_execute_model(prefill_output)
+        worker_sample_tokens(None)
+
+        # Step 2: greedy q=decode_query_len spec-decode verify step.
+        verify_new_block = any(decode_block_deltas)
+        verify_cached = CachedRequestData.make_empty()
+        verify_cached.req_ids = list(req_ids)
+        verify_cached.num_computed_tokens = [prompt_len] * batch_size
+        verify_cached.num_output_tokens = [1] * batch_size
+        verify_cached.new_block_ids = [
+            tuple(_alloc_blocks(n) for n in decode_block_deltas)
+            if verify_new_block
+            else None
+            for _ in range(batch_size)
+        ]
+        verify_output = SchedulerOutput.make_empty()
+        verify_output.scheduled_cached_reqs = verify_cached
+        verify_output.num_scheduled_tokens = {rid: decode_query_len for rid in req_ids}
+        if num_spec_steps > 0:
+            verify_output.scheduled_spec_decode_tokens = {
+                rid: [0] * num_spec_steps for rid in req_ids
+            }
+        verify_output.total_num_scheduled_tokens = decode_query_len * batch_size
+        verify_output.num_common_prefix_blocks = [0] * num_kv_cache_groups
+        worker_execute_model(verify_output)
+        worker_sample_tokens(None)
+
+        # Step 3: greedy q=1 decode step (single accepted token).
+        q1_new_block = any(q1_block_deltas)
+        q1_cached = CachedRequestData.make_empty()
+        q1_cached.req_ids = list(req_ids)
+        q1_cached.num_computed_tokens = [decode_len] * batch_size
+        q1_cached.num_output_tokens = [1 + decode_query_len] * batch_size
+        q1_cached.new_block_ids = [
+            tuple(_alloc_blocks(n) for n in q1_block_deltas) if q1_new_block else None
+            for _ in range(batch_size)
+        ]
+        q1_output = SchedulerOutput.make_empty()
+        q1_output.scheduled_cached_reqs = q1_cached
+        q1_output.num_scheduled_tokens = {rid: 1 for rid in req_ids}
+        q1_output.total_num_scheduled_tokens = batch_size
+        q1_output.num_common_prefix_blocks = [0] * num_kv_cache_groups
+        worker_execute_model(q1_output)
+        worker_sample_tokens(None)
+
+        # Free this bucket's requests before the next (blocks reused).
+        cleanup_output = SchedulerOutput.make_empty()
+        cleanup_output.finished_req_ids = set(req_ids)
+        worker_execute_model(cleanup_output)
+        warmed_any = True
+
+    return warmed_any
+
+
 def run_mixed_prefill_decode_warmup(
     model_runner: GPUModelRunner,
     worker_execute_model: Callable[[SchedulerOutput], Any],
@@ -353,5 +672,23 @@ def warmup_kernels(
     cleanup_output = SchedulerOutput.make_empty()
     cleanup_output.finished_req_ids = set(req_ids)
     worker_execute_model(cleanup_output)
+
+    # Wonderful long-prefill + greedy MTP warmup (env-gated, DEFAULT OFF).
+    # Runs after the short-warmup requests above are freed so their KV blocks
+    # are reusable. The KV connector stays disabled for these passes.
+    if _wonderful_long_warmup() and not model_runner.is_pooling_model:
+        run_long_prefill_warmup(
+            model_runner,
+            worker_execute_model,
+            worker_sample_tokens,
+            _wonderful_long_warmup_prefill_tokens(),
+        )
+        run_greedy_mtp_decode_warmup(
+            model_runner,
+            worker_execute_model,
+            worker_sample_tokens,
+            _long_warmup_capture_batch_sizes(model_runner),
+        )
+
     model_runner.kv_connector.set_disabled(False)
     torch.accelerator.synchronize()
