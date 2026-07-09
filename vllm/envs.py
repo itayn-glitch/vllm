@@ -103,6 +103,7 @@ if TYPE_CHECKING:
     VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D: bool = False
     VLLM_WONDERFUL_FLASH_GLOBAL: bool = True
     VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D_ROWS: int = 0
+    VLLM_WONDERFUL_COMPACT_JSON: bool = False
     VLLM_GPU_SYNC_CHECK: Literal["warn", "error"] | None = None
     MAX_JOBS: str | None = None
     NVCC_THREADS: str | None = None
@@ -655,6 +656,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D_ROWS": lambda: int(
         os.getenv("VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D_ROWS", "0")
+    ),
+    # Force minimal-whitespace JSON for structured/guided JSON-schema output
+    # (tool calls, response_format json_schema). When on, xgrammar/guidance
+    # compile JSON-schema grammars with any_whitespace disabled, so the model
+    # cannot burn decode steps on spaces/newlines between JSON tokens -> fewer
+    # output tokens and faster tool-call completion. Default OFF.
+    "VLLM_WONDERFUL_COMPACT_JSON": lambda: bool(
+        int(os.getenv("VLLM_WONDERFUL_COMPACT_JSON", "0"))
     ),
     # If set, enable PyTorch's GPU<->CPU synchronization debug mode around
     # the worker's `execute_model` and `sample_tokens` calls. Valid values
