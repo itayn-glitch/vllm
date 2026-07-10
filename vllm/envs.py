@@ -102,11 +102,13 @@ if TYPE_CHECKING:
     VLLM_WONDERFUL_TRITON_ATTN_DECODE_NUM_WARPS: int | None = None
     VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D: bool = False
     VLLM_WONDERFUL_FLASH_GLOBAL: bool = True
+    VLLM_WONDERFUL_FLASH_GLOBAL_MIN_Q: int = 32
     VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D_ROWS: int = 0
     VLLM_WONDERFUL_ADAPTIVE_SPEC: bool = False
     VLLM_WONDERFUL_ADAPTIVE_SPEC_EMA: float = 0.9
     VLLM_WONDERFUL_ADAPTIVE_SPEC_LO: float = 0.5
     VLLM_WONDERFUL_ADAPTIVE_SPEC_HI: float = 0.75
+    VLLM_WONDERFUL_K_PIECEWISE: str = ""
     VLLM_GPU_SYNC_CHECK: Literal["warn", "error"] | None = None
     MAX_JOBS: str | None = None
     NVCC_THREADS: str | None = None
@@ -657,6 +659,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_WONDERFUL_FLASH_GLOBAL": lambda: bool(
         int(os.getenv("VLLM_WONDERFUL_FLASH_GLOBAL", "1"))
     ),
+    "VLLM_WONDERFUL_FLASH_GLOBAL_MIN_Q": lambda: int(
+        os.getenv("VLLM_WONDERFUL_FLASH_GLOBAL_MIN_Q", "32")
+    ),
     "VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D_ROWS": lambda: int(
         os.getenv("VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D_ROWS", "0")
     ),
@@ -674,6 +679,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_WONDERFUL_ADAPTIVE_SPEC_HI": lambda: float(
         os.getenv("VLLM_WONDERFUL_ADAPTIVE_SPEC_HI", "0.75")
+    ),
+    # Piecewise position-based speculative depth K: use a low draft depth for
+    # the opening output tokens of each request (protects TTFS, where the
+    # serial MTP drafter's forwards dominate the latency window) then switch to
+    # a high depth for steady-state throughput. Format "low:switch,high", e.g.
+    # "3:16,6" = K=3 until the youngest running request has emitted 16 output
+    # tokens, then K=6. Composes with VLLM_WONDERFUL_ADAPTIVE_SPEC as a clamp
+    # (effective K = min(piecewise, EMA), bounds [low, high]). Empty = OFF.
+    "VLLM_WONDERFUL_K_PIECEWISE": lambda: os.getenv(
+        "VLLM_WONDERFUL_K_PIECEWISE", ""
     ),
     # If set, enable PyTorch's GPU<->CPU synchronization debug mode around
     # the worker's `execute_model` and `sample_tokens` calls. Valid values

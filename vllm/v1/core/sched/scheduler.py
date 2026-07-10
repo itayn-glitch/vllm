@@ -262,6 +262,54 @@ class Scheduler(SchedulerInterface):
         self._adaptive_spec_k = self.num_spec_tokens
         self._adaptive_spec_steps = 0
 
+        # Piecewise position-based speculative depth K. Parse "low:switch,high"
+        # (e.g. "3:16,6"): use K=low for the opening `switch` output tokens of
+        # each request (protects TTFS -- the serial MTP drafter's forwards
+        # dominate the first-token window and a low K wins there) then K=high
+        # for steady-state throughput. The batch schedules a single K per step
+        # (SchedulerOutput.num_spec_tokens_to_schedule), so the youngest
+        # running request governs: while any running request is still inside its
+        # opening `switch`-token window, the whole batch uses `low`, protecting
+        # the TTFS of freshly-arrived requests. Composes with the acceptance-EMA
+        # (adaptive_spec) machinery as a clamp: effective K = min(piecewise,
+        # EMA), bounded to [low, high]. Never exceeds num_speculative_tokens.
+        # Default OFF (VLLM_WONDERFUL_K_PIECEWISE="").
+        self.k_piecewise_enabled = False
+        self._kpw_low = self.num_spec_tokens
+        self._kpw_high = self.num_spec_tokens
+        self._kpw_switch = 0
+        self._kpw_last_k: int | None = None
+        spec = envs.VLLM_WONDERFUL_K_PIECEWISE.strip()
+        if spec and self.num_spec_tokens > 0:
+            try:
+                lohi, high_str = spec.split(",", 1)
+                low_str, switch_str = lohi.split(":", 1)
+                low = int(low_str)
+                switch = int(switch_str)
+                high = int(high_str)
+                if not (0 < low <= high and switch >= 0):
+                    raise ValueError(f"bad piecewise bounds {low}:{switch},{high}")
+                # Clamp high to the configured (buffer/graph) max K.
+                self._kpw_low = min(low, self.num_spec_tokens)
+                self._kpw_high = min(high, self.num_spec_tokens)
+                self._kpw_switch = switch
+                self.k_piecewise_enabled = True
+                logger.info(
+                    "K-piecewise speculative depth ENABLED: K=%d for first %d "
+                    "output tokens then K=%d (configured max=%d)%s",
+                    self._kpw_low,
+                    self._kpw_switch,
+                    self._kpw_high,
+                    self.num_spec_tokens,
+                    " + EMA clamp" if self.adaptive_spec_enabled else "",
+                )
+            except (ValueError, IndexError):
+                logger.warning(
+                    "Ignoring malformed VLLM_WONDERFUL_K_PIECEWISE=%r "
+                    "(expected 'low:switch,high', e.g. '3:16,6')",
+                    spec,
+                )
+
         # Create the KV cache manager.
         if hash_block_size is None:
             hash_block_size = block_size
@@ -1095,10 +1143,40 @@ class Scheduler(SchedulerInterface):
             ]
         # Adaptive (acceptance-EMA driven) depth. min() so it composes with the
         # batch-size lookup above and can only reduce K, never exceed it.
-        if self.adaptive_spec_enabled:
+        # When piecewise is enabled the EMA acts purely as a clamp (applied
+        # below); avoid double-applying the standalone {2,3,4} mapping here.
+        if self.adaptive_spec_enabled and not self.k_piecewise_enabled:
             num_spec_tokens_to_schedule = min(
                 num_spec_tokens_to_schedule, self._adaptive_spec_k
             )
+        # Piecewise position-based depth, composed with the EMA as a clamp:
+        # effective K = min(piecewise, EMA), bounded to [low, high]. The
+        # youngest running request governs the batch (single K per step).
+        if self.k_piecewise_enabled:
+            any_young = any(
+                r.num_output_tokens < self._kpw_switch for r in self.running
+            )
+            pw_k = self._kpw_low if (any_young or not self.running) else self._kpw_high
+            eff_k = pw_k
+            if self.adaptive_spec_enabled:
+                eff_k = min(eff_k, self._adaptive_spec_k)
+            # Bound to [low, high] and never exceed the configured max.
+            eff_k = max(self._kpw_low, min(eff_k, self._kpw_high))
+            num_spec_tokens_to_schedule = min(num_spec_tokens_to_schedule, eff_k)
+            if eff_k != self._kpw_last_k:
+                logger.info(
+                    "K-piecewise transition: K=%d -> %d (running=%d, "
+                    "min_out_tokens=%d, piecewise=%d%s)",
+                    self._kpw_last_k if self._kpw_last_k is not None else -1,
+                    eff_k,
+                    len(self.running),
+                    min((r.num_output_tokens for r in self.running), default=-1),
+                    pw_k,
+                    f", ema_k={self._adaptive_spec_k}"
+                    if self.adaptive_spec_enabled
+                    else "",
+                )
+                self._kpw_last_k = eff_k
 
         scheduler_output = SchedulerOutput(
             scheduled_new_reqs=new_reqs_data,
@@ -2334,7 +2412,17 @@ class Scheduler(SchedulerInterface):
                 alpha * self._adaptive_spec_ema + (1.0 - alpha) * step_rate
             )
         ema = self._adaptive_spec_ema
-        if ema < envs.VLLM_WONDERFUL_ADAPTIVE_SPEC_LO:
+        if self.k_piecewise_enabled:
+            # Composed with piecewise: the EMA clamps within [low, high].
+            # Map to {low, 4, high} so the captured CUDA-graph K shapes
+            # {3, 4, 6} are the only ones exercised (for the default 3:16,6).
+            if ema < envs.VLLM_WONDERFUL_ADAPTIVE_SPEC_LO:
+                k = self._kpw_low
+            elif ema > envs.VLLM_WONDERFUL_ADAPTIVE_SPEC_HI:
+                k = self._kpw_high
+            else:
+                k = max(self._kpw_low, min(4, self._kpw_high))
+        elif ema < envs.VLLM_WONDERFUL_ADAPTIVE_SPEC_LO:
             k = 2
         elif ema > envs.VLLM_WONDERFUL_ADAPTIVE_SPEC_HI:
             k = 4
