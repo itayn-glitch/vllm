@@ -203,123 +203,177 @@ class TestLRUCaps(RouterTestBase):
 
 class TestPrewarmGate(RouterTestBase):
     def test_initial_not_ready(self):
-        g = router.PrewarmGate()
+        g = router.PrewarmGate(required=True)
         self.assertEqual(g.state, "pending")
         self.assertFalse(g.ready)
 
     def test_running_not_ready(self):
-        g = router.PrewarmGate()
+        g = router.PrewarmGate(required=True)
         g.mark_running()
         self.assertEqual(g.state, "running")
         self.assertFalse(g.ready)
         self.assertIsNotNone(g.started_at)
 
-    def test_done_is_ready(self):
-        g = router.PrewarmGate()
-        g.mark_running()
-        g.mark_done()
-        self.assertTrue(g.ready)
-        self.assertEqual(g.state, "done")
+    def test_done_is_ready_regardless_of_required(self):
+        for req in (True, False):
+            g = router.PrewarmGate(required=req)
+            g.mark_running()
+            g.mark_done()
+            self.assertTrue(g.ready)
+            self.assertEqual(g.state, "done")
 
-    def test_valve_states_are_ready(self):
+    def test_skipped_is_always_ready(self):
+        # skipped = WARMUP_PROMPT_FILE unset (explicit no-prewarm mode)
+        for req in (True, False):
+            g = router.PrewarmGate(required=req)
+            g.mark_skipped("WARMUP_PROMPT_FILE unset")
+            self.assertTrue(g.ready)
+
+    def test_required_failure_holds_503(self):
+        # P0: required prewarm failure/timeout must NOT become ready.
         for setter, state in (
-            (lambda g: g.mark_skipped("no file"), "skipped"),
             (lambda g: g.mark_failed("boom"), "failed"),
             (lambda g: g.mark_timeout(), "timeout"),
         ):
-            g = router.PrewarmGate()
+            g = router.PrewarmGate(required=True, allow_degraded=False)
             setter(g)
-            self.assertTrue(g.ready, f"{state} must be ready (safety valve)")
             self.assertEqual(g.state, state)
+            self.assertFalse(g.ready, f"required {state} must hold /health at 503")
+
+    def test_required_failure_with_degraded_override_is_ready(self):
+        for setter, state in (
+            (lambda g: g.mark_failed("boom"), "failed"),
+            (lambda g: g.mark_timeout(), "timeout"),
+        ):
+            g = router.PrewarmGate(required=True, allow_degraded=True)
+            setter(g)
+            self.assertEqual(g.state, state)
+            self.assertTrue(g.ready, f"PREWARM_ALLOW_DEGRADED=1 must unlock {state}")
+
+    def test_not_required_failure_is_ready(self):
+        for setter in (lambda g: g.mark_failed("boom"), lambda g: g.mark_timeout()):
+            g = router.PrewarmGate(required=False, allow_degraded=False)
+            setter(g)
+            self.assertTrue(g.ready, "non-required failure must be ready (valve)")
 
     def test_snapshot_shape(self):
-        g = router.PrewarmGate()
+        g = router.PrewarmGate(required=True)
         snap = g.snapshot()
-        for k in ("state", "ready", "detail", "warmup_file", "timeout_s", "elapsed_s"):
+        for k in ("state", "ready", "required", "allow_degraded", "detail",
+                  "warmup_file", "timeout_s", "elapsed_s"):
             self.assertIn(k, snap)
+        self.assertTrue(snap["required"])
+
+    # ---- _prewarm task paths ----
 
     def test_prewarm_skips_when_file_unset(self):
         router.WARMUP_PROMPT_FILE = ""
-        router.prewarm = router.PrewarmGate()
+        router.prewarm = router.PrewarmGate(required=False)
         asyncio.run(router._prewarm({"client": None}))
         self.assertEqual(router.prewarm.state, "skipped")
         self.assertTrue(router.prewarm.ready)
 
-    def test_prewarm_skips_when_file_missing(self):
+    def test_prewarm_missing_file_required_holds_503(self):
+        # The smoke negative test in code form: file configured but absent,
+        # required mode -> failed and NOT ready.
         router.WARMUP_PROMPT_FILE = "/no/such/warmup/file.txt"
-        router.prewarm = router.PrewarmGate()
+        router.prewarm = router.PrewarmGate(required=True, allow_degraded=False)
         asyncio.run(router._prewarm({"client": None}))
-        self.assertEqual(router.prewarm.state, "skipped")
-        self.assertTrue(router.prewarm.ready)
+        self.assertEqual(router.prewarm.state, "failed")
+        self.assertFalse(router.prewarm.ready)
 
-    def test_prewarm_timeout_valve(self):
-        # A warmup that never returns must trip the timeout valve -> ready anyway.
-        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as f:
-            f.write("shared prefix text")
-            path = f.name
-        self.addCleanup(os.unlink, path)
-        router.WARMUP_PROMPT_FILE = path
-        router.PREWARM_TIMEOUT_S = 0.2
-        router.prewarm = router.PrewarmGate()
-
-        async def _ok_health(client, idx, b):
-            return True
-
-        async def _hang(client, idx, b, prompt):
-            await asyncio.sleep(30)   # far longer than PREWARM_TIMEOUT_S
-
-        orig_wait, orig_warm = router._wait_healthy, router._warm_one
-        router._wait_healthy, router._warm_one = _ok_health, _hang
-        try:
-            asyncio.run(router._prewarm({"client": None}))
-        finally:
-            router._wait_healthy, router._warm_one = orig_wait, orig_warm
-        self.assertEqual(router.prewarm.state, "timeout")
-        self.assertTrue(router.prewarm.ready)
-
-    def test_prewarm_success_marks_done(self):
-        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as f:
-            f.write("shared prefix text")
-            path = f.name
-        self.addCleanup(os.unlink, path)
-        router.WARMUP_PROMPT_FILE = path
-        router.PREWARM_TIMEOUT_S = 5
-        router.prewarm = router.PrewarmGate()
-
-        async def _ok_health(client, idx, b):
-            return True
-
-        async def _warm(client, idx, b, prompt):
-            return None
-
-        orig_wait, orig_warm = router._wait_healthy, router._warm_one
-        router._wait_healthy, router._warm_one = _ok_health, _warm
-        try:
-            asyncio.run(router._prewarm({"client": None}))
-        finally:
-            router._wait_healthy, router._warm_one = orig_wait, orig_warm
-        self.assertEqual(router.prewarm.state, "done")
-        self.assertTrue(router.prewarm.ready)
-
-    def test_prewarm_failed_when_backends_never_healthy(self):
-        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as f:
-            f.write("prefix")
-            path = f.name
-        self.addCleanup(os.unlink, path)
-        router.WARMUP_PROMPT_FILE = path
-        router.prewarm = router.PrewarmGate()
-
-        async def _bad_health(client, idx, b):
-            return False
-
-        orig_wait = router._wait_healthy
-        router._wait_healthy = _bad_health
-        try:
-            asyncio.run(router._prewarm({"client": None}))
-        finally:
-            router._wait_healthy = orig_wait
+    def test_prewarm_missing_file_with_override_is_ready(self):
+        router.WARMUP_PROMPT_FILE = "/no/such/warmup/file.txt"
+        router.prewarm = router.PrewarmGate(required=True, allow_degraded=True)
+        asyncio.run(router._prewarm({"client": None}))
         self.assertEqual(router.prewarm.state, "failed")
         self.assertTrue(router.prewarm.ready)
+
+    def test_prewarm_missing_file_not_required_is_ready(self):
+        router.WARMUP_PROMPT_FILE = "/no/such/warmup/file.txt"
+        router.prewarm = router.PrewarmGate(required=False)
+        asyncio.run(router._prewarm({"client": None}))
+        self.assertEqual(router.prewarm.state, "failed")
+        self.assertTrue(router.prewarm.ready)
+
+    def _run_prewarm(self, warm, wait, required, allow_degraded, timeout=5,
+                     prompt="shared prefix text"):
+        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as f:
+            f.write(prompt)
+            path = f.name
+        self.addCleanup(os.unlink, path)
+        router.WARMUP_PROMPT_FILE = path
+        router.PREWARM_TIMEOUT_S = timeout
+        router.prewarm = router.PrewarmGate(required=required,
+                                            allow_degraded=allow_degraded)
+        orig_wait, orig_warm = router._wait_healthy, router._warm_one
+        router._wait_healthy, router._warm_one = wait, warm
+        try:
+            asyncio.run(router._prewarm({"client": None}))
+        finally:
+            router._wait_healthy, router._warm_one = orig_wait, orig_warm
+        return router.prewarm
+
+    @staticmethod
+    async def _ok_health(client, idx, b):
+        return True
+
+    @staticmethod
+    async def _bad_health(client, idx, b):
+        return False
+
+    @staticmethod
+    async def _warm_ok(client, idx, b, prompt):
+        return None
+
+    @staticmethod
+    async def _warm_hang(client, idx, b, prompt):
+        await asyncio.sleep(30)   # far longer than PREWARM_TIMEOUT_S
+
+    @staticmethod
+    async def _warm_boom(client, idx, b, prompt):
+        raise RuntimeError("backend exploded")
+
+    def test_prewarm_timeout_required_holds_503(self):
+        g = self._run_prewarm(self._warm_hang, self._ok_health,
+                              required=True, allow_degraded=False, timeout=0.2)
+        self.assertEqual(g.state, "timeout")
+        self.assertFalse(g.ready)
+
+    def test_prewarm_timeout_with_override_is_ready(self):
+        g = self._run_prewarm(self._warm_hang, self._ok_health,
+                              required=True, allow_degraded=True, timeout=0.2)
+        self.assertEqual(g.state, "timeout")
+        self.assertTrue(g.ready)
+
+    def test_prewarm_timeout_not_required_is_ready(self):
+        g = self._run_prewarm(self._warm_hang, self._ok_health,
+                              required=False, allow_degraded=False, timeout=0.2)
+        self.assertEqual(g.state, "timeout")
+        self.assertTrue(g.ready)
+
+    def test_prewarm_error_required_holds_503(self):
+        g = self._run_prewarm(self._warm_boom, self._ok_health,
+                              required=True, allow_degraded=False)
+        self.assertEqual(g.state, "failed")
+        self.assertFalse(g.ready)
+
+    def test_prewarm_success_marks_done(self):
+        g = self._run_prewarm(self._warm_ok, self._ok_health,
+                              required=True, allow_degraded=False)
+        self.assertEqual(g.state, "done")
+        self.assertTrue(g.ready)
+
+    def test_prewarm_failed_when_backends_never_healthy_required(self):
+        g = self._run_prewarm(self._warm_ok, self._bad_health,
+                              required=True, allow_degraded=False)
+        self.assertEqual(g.state, "failed")
+        self.assertFalse(g.ready)
+
+    def test_env_default_required_follows_warmup_file(self):
+        # PREWARM_REQUIRED defaults: 1 when WARMUP_PROMPT_FILE set, else 0.
+        src = open(os.path.join(_HERE, "local_router.py")).read()
+        self.assertIn('"1" if WARMUP_PROMPT_FILE else "0"', src)
 
 
 if __name__ == "__main__":

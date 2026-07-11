@@ -32,17 +32,25 @@ Prewarm-gated readiness (P1 fix, 2026-07-11):
   prefix is cached on every backend, otherwise scale-up serves multi-second
   cold-prefix requests. /health therefore returns 503 until BOTH:
     (a) every backend /health is 200, AND
-    (b) the prewarm task has reached a terminal state.
-  SAFETY VALVE (a deploy must never deadlock on a bad warmup file): the prewarm
-  task always reaches a terminal state and readiness is granted anyway (with a
-  loud log) if WARMUP_PROMPT_FILE is unset/missing, if prewarm fails, or if it
-  exceeds PREWARM_TIMEOUT_S (default 180s, timed from when all backends are
-  healthy). Only a genuine, bounded, successful prewarm keeps /health at 503
-  meanwhile; it can never wedge readiness forever.
-  Prewarm state is exposed in /router/stats.
+    (b) the prewarm gate reports ready.
 
-/health          -> 200 only when ALL backends /health are 200 AND prewarm is
-                    terminal (done/skipped/failed/timeout); else 503.
+  PREWARM_REQUIRED semantics (P0 review fix, 2026-07-11):
+    * WARMUP_PROMPT_FILE unset -> PREWARM_REQUIRED defaults to 0: prewarm is
+      skipped and readiness follows backend health alone (dev / explicitly-no-
+      prewarm mode; logged).
+    * WARMUP_PROMPT_FILE set   -> PREWARM_REQUIRED defaults to 1: a missing
+      warmup file, a prewarm failure, or exceeding PREWARM_TIMEOUT_S (default
+      180s, timed from when all backends are healthy) keeps /health at 503 so
+      the deploy FAILS VISIBLY instead of silently serving cold-prefix traffic.
+    * PREWARM_ALLOW_DEGRADED=1 -> explicit override: failure/timeout/missing
+      file grants readiness anyway, with a loud log (escape hatch when serving
+      degraded beats not serving).
+    Both can be forced explicitly (PREWARM_REQUIRED=0/1).
+  Prewarm state (incl. required / allow_degraded) is exposed in /router/stats.
+
+/health          -> 200 only when ALL backends /health are 200 AND the prewarm
+                    gate is ready (done/skipped; failed/timeout only when not
+                    required or PREWARM_ALLOW_DEGRADED=1); else 503.
 /router/stats    -> per-backend inflight + assigned-session counts + overrides
                     + suffix-aware decision counters + prewarm state.
 
@@ -74,6 +82,14 @@ OVERRIDE_SLACK = 4              # override if inflight[h] > 2*min_inflight + OVE
 SUFFIX_AWARE = os.getenv("VLLM_ROUTER_SUFFIX_AWARE", "1").strip() not in ("0", "false", "no", "")
 WARMUP_PROMPT_FILE = os.getenv("WARMUP_PROMPT_FILE", "").strip()   # optional shared-prefix prewarm
 PREWARM_TIMEOUT_S = float(os.getenv("PREWARM_TIMEOUT_S", "180"))   # cap on warmup requests (post-health)
+_TRUTHY = ("1", "true", "yes", "on")
+# P0 review fix: when a warmup file is configured, prewarm is REQUIRED by default —
+# failure/timeout keeps /health at 503 (deploy fails visibly) instead of serving cold.
+PREWARM_REQUIRED = os.getenv(
+    "PREWARM_REQUIRED", "1" if WARMUP_PROMPT_FILE else "0").strip().lower() in _TRUTHY
+# Explicit escape hatch: allow degraded readiness on prewarm failure/timeout.
+PREWARM_ALLOW_DEGRADED = os.getenv(
+    "PREWARM_ALLOW_DEGRADED", "0").strip().lower() in _TRUTHY
 # How long to wait for every backend to finish loading before prewarm gives up
 # (engine load + CUDA-graph capture is minutes; keep generous).
 WORKER_LOAD_TIMEOUT_S = float(os.getenv("WORKER_LOAD_TIMEOUT_S", "1800"))
@@ -101,22 +117,31 @@ class PrewarmGate:
       pending          -> initial; task not started / waiting for backends
       running          -> backends healthy, firing warmup requests
       done             -> warmup succeeded on every backend (ideal path)
-      skipped          -> no/missing WARMUP_PROMPT_FILE (valve: ready anyway)
-      failed           -> warmup errored / backends never healthy (valve)
-      timeout          -> warmup exceeded PREWARM_TIMEOUT_S (valve)
+      skipped          -> WARMUP_PROMPT_FILE unset (no prewarm configured)
+      failed           -> missing warmup file / warmup errored / backends
+                          never healthy
+      timeout          -> warmup exceeded PREWARM_TIMEOUT_S
 
-    `ready` is True in every TERMINAL state -- the valve guarantees readiness is
-    eventually granted even on the failure/skip/timeout paths, so a deploy can
-    never deadlock. Only `pending`/`running` hold /health at 503.
+    Readiness (P0 review fix):
+      done / skipped   -> always ready.
+      failed / timeout -> ready ONLY when prewarm is not required
+                          (PREWARM_REQUIRED=0) or explicitly degraded
+                          (PREWARM_ALLOW_DEGRADED=1); otherwise /health stays
+                          503 and the deploy fails visibly.
+      pending / running-> never ready.
     """
 
     TERMINAL = frozenset({"done", "skipped", "failed", "timeout"})
+    DEGRADED = frozenset({"failed", "timeout"})
 
-    def __init__(self):
+    def __init__(self, required=None, allow_degraded=None):
         self.state = "pending"
         self.detail = ""
         self.started_at = None    # when warmup requests began (backends healthy)
         self.finished_at = None
+        self.required = PREWARM_REQUIRED if required is None else required
+        self.allow_degraded = (PREWARM_ALLOW_DEGRADED if allow_degraded is None
+                               else allow_degraded)
 
     def mark_running(self):
         self.state = "running"
@@ -141,7 +166,11 @@ class PrewarmGate:
 
     @property
     def ready(self) -> bool:
-        return self.state in self.TERMINAL
+        if self.state in ("done", "skipped"):
+            return True
+        if self.state in self.DEGRADED:
+            return (not self.required) or self.allow_degraded
+        return False
 
     @property
     def elapsed(self):
@@ -154,11 +183,26 @@ class PrewarmGate:
         return {
             "state": self.state,
             "ready": self.ready,
+            "required": self.required,
+            "allow_degraded": self.allow_degraded,
             "detail": self.detail,
             "warmup_file": WARMUP_PROMPT_FILE or None,
             "timeout_s": PREWARM_TIMEOUT_S,
             "elapsed_s": self.elapsed,
         }
+
+    def log_outcome(self, reason: str) -> None:
+        """Loud, uniform log for every non-done terminal transition."""
+        if self.ready:
+            log.error("prewarm %s: %s -> READY %s (required=%s allow_degraded=%s) — "
+                      "fresh replica may serve cold-prefix requests",
+                      self.state.upper(), reason,
+                      "DEGRADED" if self.state in self.DEGRADED else "(not required)",
+                      self.required, self.allow_degraded)
+        else:
+            log.error("prewarm %s: %s -> /health HELD AT 503 (PREWARM_REQUIRED=1). "
+                      "Deploy fails visibly; set PREWARM_ALLOW_DEGRADED=1 to serve "
+                      "degraded instead.", self.state.upper(), reason)
 
 
 prewarm = PrewarmGate()
@@ -422,20 +466,21 @@ async def _prewarm(app: web.Application) -> None:
 
     Path (happy): wait for every backend healthy -> mark_running -> fire the
     shared-prefix warmup at all backends within PREWARM_TIMEOUT_S -> mark_done.
-    Every failure branch is a SAFETY VALVE that still becomes terminal (ready
-    anyway) and logs loudly so a deploy can never deadlock on a bad warmup file.
+    Failure branches (missing file / failure / timeout) become terminal
+    failed/timeout states: when PREWARM_REQUIRED, /health stays 503 (deploy
+    fails visibly); when not required or PREWARM_ALLOW_DEGRADED=1, readiness
+    is granted anyway with a loud log.
     """
     client: ClientSession = app["client"]
 
     if not WARMUP_PROMPT_FILE:
         prewarm.mark_skipped("WARMUP_PROMPT_FILE unset")
-        log.warning("prewarm: WARMUP_PROMPT_FILE unset -> READY ANYWAY (no shared-prefix "
-                    "prewarm; fresh replicas may serve cold-prefix requests)")
+        log.warning("prewarm: WARMUP_PROMPT_FILE unset -> skipped, ready on backend "
+                    "health alone (fresh replicas may serve cold-prefix requests)")
         return
     if not os.path.exists(WARMUP_PROMPT_FILE):
-        prewarm.mark_skipped(f"file not found: {WARMUP_PROMPT_FILE}")
-        log.warning("prewarm: WARMUP_PROMPT_FILE %s NOT FOUND -> READY ANYWAY (no prewarm)",
-                    WARMUP_PROMPT_FILE)
+        prewarm.mark_failed(f"file not found: {WARMUP_PROMPT_FILE}")
+        prewarm.log_outcome(f"WARMUP_PROMPT_FILE {WARMUP_PROMPT_FILE} not found")
         return
     with open(WARMUP_PROMPT_FILE) as f:
         prompt = f.read()
@@ -444,7 +489,7 @@ async def _prewarm(app: web.Application) -> None:
     if not all(healthy):
         bad = [i for i, ok in enumerate(healthy) if not ok]
         prewarm.mark_failed(f"backends never healthy: {bad}")
-        log.error("prewarm: backends %s never became healthy -> READY ANYWAY (no prewarm)", bad)
+        prewarm.log_outcome(f"backends {bad} never became healthy")
         return
 
     prewarm.mark_running()
@@ -456,12 +501,12 @@ async def _prewarm(app: web.Application) -> None:
             timeout=PREWARM_TIMEOUT_S)
     except asyncio.TimeoutError:
         prewarm.mark_timeout()
-        log.error("prewarm: EXCEEDED PREWARM_TIMEOUT_S=%.0fs -> READY ANYWAY "
-                  "(shared prefix may be only partially cached)", PREWARM_TIMEOUT_S)
+        prewarm.log_outcome(f"exceeded PREWARM_TIMEOUT_S={PREWARM_TIMEOUT_S:.0f}s "
+                            "(shared prefix may be only partially cached)")
         return
     except Exception as e:  # noqa: BLE001
         prewarm.mark_failed(repr(e))
-        log.error("prewarm: FAILED %r -> READY ANYWAY (no prewarm)", e)
+        prewarm.log_outcome(f"warmup request failed: {e!r}")
         return
     prewarm.mark_done()
     log.info("prewarm: complete on all %d backend(s) in %.1fs -> READY",
@@ -494,7 +539,8 @@ async def make_app() -> web.Application:
 
 if __name__ == "__main__":
     log.info("router starting: %d backend(s) %s -> :%d (suffix_aware=%s, prewarm_file=%s, "
-             "prewarm_timeout=%.0fs)",
+             "prewarm_timeout=%.0fs, prewarm_required=%s, allow_degraded=%s)",
              GPU_COUNT, BACKENDS, LISTEN_PORT, SUFFIX_AWARE,
-             WARMUP_PROMPT_FILE or "(none)", PREWARM_TIMEOUT_S)
+             WARMUP_PROMPT_FILE or "(none)", PREWARM_TIMEOUT_S,
+             PREWARM_REQUIRED, PREWARM_ALLOW_DEGRADED)
     web.run_app(make_app(), host="0.0.0.0", port=LISTEN_PORT, access_log=None)

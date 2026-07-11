@@ -120,6 +120,17 @@ COPY patches/ /patches/
 COPY build-info.txt /opt/build-info.txt
 
 # =============================================================================
+# v4 rows-invariant overlay (review P2): triton_attn.py now derives scratch
+# rows = max(env ROWS, max_num_seqs x (num_speculative_tokens+1)) and warns
+# when the env value had to be raised -- the silent 2D-kernel capture bug can
+# never recur from config drift. Overlaid as a late layer onto the editable
+# install (pure-python change; avoids invalidating the compiled-ext layer).
+# Same content is committed in the fork tree (branch deploy/router).
+# =============================================================================
+COPY triton_attn.py /opt/build/gemma-vllm/vllm/v1/attention/backends/triton_attn.py
+RUN python -c "import ast; src=open('/opt/build/gemma-vllm/vllm/v1/attention/backends/triton_attn.py').read(); ast.parse(src); assert 'required_rows' in src and 'num_speculative_tokens' in src; print('TRITON_ATTN_ROWS_INVARIANT_OK')"
+
+# =============================================================================
 # Runtime env — baked in: the CONFIRMED shipped arm "act2m7" (rb2 bench, passed the
 # promotion gate; warm c1/c4/c8 TTFS p50 = 104/159/192ms normal, cold c1 1390ms).
 # - FLASH_GLOBAL_MIN_Q=32: flash fires PREFILL-ONLY; the q=5 MTP verify stays on the

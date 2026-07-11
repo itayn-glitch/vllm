@@ -167,9 +167,37 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
         )
         softmax_segm_rows = self.seq_threshold_3D
         if envs.VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D:
+            env_rows = envs.VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D_ROWS
+            # Invariant: the small-q 3D verifier consumes (K+1) scratch rows
+            # per active sequence, so size the scratch for max_num_seqs even
+            # when the env var lags a config change. Otherwise CUDA graphs
+            # captured for batches above env_rows // (K+1) sequences silently
+            # fall back to the 2D kernel.
+            spec_config = vllm_config.speculative_config
+            num_spec = (
+                spec_config.num_speculative_tokens
+                if spec_config is not None
+                else 0
+            )
+            required_rows = vllm_config.scheduler_config.max_num_seqs * (
+                num_spec + 1
+            )
+            if env_rows and required_rows > env_rows:
+                logger.warning(
+                    "VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D_ROWS=%d is below "
+                    "max_num_seqs (%d) x (num_speculative_tokens + 1) (%d) = "
+                    "%d; raising scratch rows to %d so the 3D verifier stays "
+                    "active at full batch.",
+                    env_rows,
+                    vllm_config.scheduler_config.max_num_seqs,
+                    num_spec + 1,
+                    required_rows,
+                    required_rows,
+                )
             softmax_segm_rows = max(
                 softmax_segm_rows,
-                envs.VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D_ROWS,
+                env_rows,
+                required_rows,
             )
         headdim_padded = next_power_of_2(self.headdim)
         self.softmax_segm_output = torch.empty(
