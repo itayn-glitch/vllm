@@ -1,0 +1,149 @@
+# syntax=docker/dockerfile:1
+# =============================================================================
+# Together image: Gemma-4 31B M7 fully-optimized TTFS stack
+#   vLLM fork  gemma-vllm-wonderful @ 401417d  (branch wonderful/flash-global-m7)
+#   flash      flash-attention-hopper @ cf5564a (branch wonderful/hopper-head512)
+#
+# THE BUILD CONTEXT MUST BE THE EDITED WORKING TREE, NOT A git clone:
+#   both repos carry uncommitted recipe fixes (flash: setup.py sm_80 gate L188 +
+#   mainloop smem_k_fp8; vLLM: 6 files) that are NOT on any pushed branch.
+#   build-together-image.sh stages the on-box /opt/dlami/nvme/src trees (which
+#   already have every fix applied and are verified-building) as ./flash-src and
+#   ./vllm-src in the context.
+#
+# DUAL CUDA (hard-won, see gemma-hopper-box-access.md "M7 FLASH BUILD" recipe):
+#   * runtime + vLLM  -> CUDA 13.0 + torch 2.11.0+cu130 (fork pins cu13)
+#   * standalone flash_attn_interface (what VLLM_WONDERFUL_FLASH_GLOBAL=1 imports
+#     at triton_attn.py:856) -> MUST be built with CUDA 12.9 nvcc, because the
+#     kernel uses __cudaLaunch which CUDA 13 removed. torch(cu130) blocks a 12.9
+#     build via _check_cuda_version, so we no-op that check with a sitecustomize
+#     shim on PYTHONPATH. The 12.9-built .so loads + runs fine in the cu130
+#     runtime (flash uses the driver API + cutlass, not torch's CUDA-13 ABI).
+# =============================================================================
+FROM nvidia/cuda:13.0.1-devel-ubuntu22.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    HOME=/root \
+    PIP_NO_CACHE_DIR=1 \
+    TORCH_CUDA_ARCH_LIST=9.0a \
+    MAX_JOBS=32
+
+# --- OS + BOTH CUDA toolkits (13.0 from base; add 12.9 for the flash nvcc) -----
+# The base image already has NVIDIA's CUDA apt repo configured. cuda-toolkit-12-9
+# installs side-by-side into /usr/local/cuda-12.9 (does not touch 13.0's tree).
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        python3.10 python3.10-dev python3-pip \
+        git ninja-build ccache curl ca-certificates \
+        cuda-toolkit-12-9 && \
+    rm -rf /var/lib/apt/lists/* && \
+    ln -sf /usr/bin/python3.10 /usr/bin/python
+
+RUN python -m pip install --upgrade pip setuptools wheel packaging ninja cmake setuptools_scm setuptools_rust
+
+# --- pinned torch stack: torch 2.11.0 + cu130 (fork requirements/cuda.txt) -----
+# Pulls the nvidia-* cu13 wheels (incl. nvidia-cuda-cccl) into dist-packages;
+# the flash build below reads the CCCL/CUB headers from that wheel.
+RUN pip install --force-reinstall \
+        torch==2.11.0 torchvision==0.26.0 torchaudio==2.11.0 \
+        --index-url https://download.pytorch.org/whl/cu130 && \
+    python -c "import torch;print('torch',torch.__version__,'cuda',torch.version.cuda)"
+
+# CUB/CCCL headers for the CUDA-12.9 flash build (the "CCCL relocation" the recipe
+# needs). torch(cu130) does not pull this on its own; pin the same build the box uses.
+# Provides the module nvidia.cuda_cccl with include/cub.
+# nvidia-cuda-cccl-cu12 (matches the 12.9 nvcc) is what actually ships the
+# nvidia/cuda_cccl/include/cub headers; the unsuffixed nvidia-cuda-cccl is an empty stub.
+RUN pip install "nvidia-cuda-cccl-cu12==12.9.27" && \
+    python -c "import os,nvidia.cuda_cccl as c;print('CCCL', os.path.join(os.path.dirname(c.__file__),'include'))"
+
+WORKDIR /opt/build
+
+# =============================================================================
+# STAGE 1: standalone flash_attn_interface  (CUDA 12.9 nvcc, hdim512+dequant only)
+# =============================================================================
+COPY flash-src/ /opt/build/flash-attention-hopper/
+RUN set -eux; \
+    export CUDA_HOME=/usr/local/cuda-12.9; \
+    export PATH=/usr/local/cuda-12.9/bin:$PATH; \
+    export LD_LIBRARY_PATH=/usr/local/cuda-12.9/lib64:${LD_LIBRARY_PATH:-}; \
+    # (1) sitecustomize shim: no-op torch's build-time CUDA version check so the
+    #     12.9 nvcc build is allowed under a cu130 torch.
+    mkdir -p /opt/nvcc-bypass; \
+    printf 'try:\n import torch.utils.cpp_extension as _c\n _c._check_cuda_version=lambda *a,**k:None\nexcept Exception:\n pass\n' > /opt/nvcc-bypass/sitecustomize.py; \
+    export PYTHONPATH=/opt/nvcc-bypass:${PYTHONPATH:-}; \
+    # (2) CUB/CCCL headers from the pip nvidia-cuda-cccl wheel (CUDA-13 relocation)
+    CCCL="$(python -c 'import os,nvidia.cuda_cccl as c;print(os.path.join(os.path.dirname(c.__file__),"include"))')"; \
+    export NVCC_PREPEND_FLAGS="-I$CCCL"; export CPATH="$CCCL:${CPATH:-}"; \
+    # (3) force system 12.9 nvcc (else the toolkit auto-fetches 13.2)
+    rm -rf /root/.flashattn; \
+    nvcc --version | tail -1; \
+    cd /opt/build/flash-attention-hopper/hopper; \
+    rm -rf build *.egg-info; \
+    # (4) hdim512 + dequant ONLY. M7 global routes head-512; local head-256 stays
+    #     on Triton. FP16 + hdim64/96/128/192/256 + hdimdiff192 disabled.
+    #     setup.py L188 is patched (gate sm_80 gencode on DISABLE_SM8x) in the src.
+    export FLASH_ATTENTION_DISABLE_FP16=TRUE \
+           FLASH_ATTENTION_DISABLE_HDIM64=TRUE FLASH_ATTENTION_DISABLE_HDIM96=TRUE \
+           FLASH_ATTENTION_DISABLE_HDIM128=TRUE FLASH_ATTENTION_DISABLE_HDIM192=TRUE \
+           FLASH_ATTENTION_DISABLE_HDIM256=TRUE FLASH_ATTENTION_DISABLE_HDIMDIFF192=TRUE \
+           FLASH_ATTENTION_DISABLE_HDIM512=FALSE FLASH_ATTENTION_DISABLE_DEQUANTKV=FALSE; \
+    python generate_kernels.py; \
+    pip install --no-build-isolation .; \
+    python -c "import flash_attn_interface; print('FLASH_IFACE_OK', flash_attn_interface.__file__)"
+
+# =============================================================================
+# STAGE 2: vLLM fork  (CUDA 13.0 nvcc; grouped decode / split-KV / MTP / flash-global)
+# =============================================================================
+COPY vllm-src/ /opt/build/gemma-vllm/
+RUN set -eux; \
+    CUDA13="$(ls -d /usr/local/cuda-13.0 2>/dev/null || ls -d /usr/local/cuda-13* | head -1)"; \
+    export CUDA_HOME="$CUDA13"; \
+    export PATH="$CUDA13/bin:$PATH"; \
+    export LD_LIBRARY_PATH="$CUDA13/lib64:${LD_LIBRARY_PATH:-}"; \
+    nvcc --version | tail -1; \
+    cd /opt/build/gemma-vllm; \
+    # clean any stray artifacts that slipped into the context (force fresh exts)
+    rm -rf build .deps/*/build *.egg-info; find . -name '*.so' -delete; \
+    # transferred without .git -> setuptools_scm needs a pretend version.
+    # TORCH_CUDA_ARCH_LIST=9.0a excludes sm100 -> fmha_sm100 optional ext skipped.
+    SETUPTOOLS_SCM_PRETEND_VERSION_FOR_VLLM=0.22.0 SETUPTOOLS_SCM_PRETEND_VERSION=0.22.0 \
+        pip install -e . --no-build-isolation; \
+    python -c "import vllm; from vllm.model_executor.models import gemma4; print('VLLM_OK', vllm.__version__)"
+
+# =============================================================================
+# Provenance: base SHAs + patches so the image is re-creatable from SHA + patch.
+# gemma-vllm.patch = the MIN_Q prefill-gating change on top of pristine 401417d
+# (envs.py + triton_attn.py); flash-attention-hopper.patch = the required build
+# fixes on top of cf5564a. Recipe details: /opt/build-info.txt.
+# =============================================================================
+COPY patches/ /patches/
+COPY build-info.txt /opt/build-info.txt
+
+# =============================================================================
+# Runtime env — baked in: the CONFIRMED shipped arm "act2m7" (rb2 bench, passed the
+# promotion gate; warm c1/c4/c8 TTFS p50 = 104/159/192ms normal, cold c1 1390ms).
+# - FLASH_GLOBAL_MIN_Q=32: flash fires PREFILL-ONLY; the q=5 MTP verify stays on the
+#   3D Triton kernel (without this, warm TTFS regresses ~50ms).
+# - Grouped decode NOT baked: act2m7 (no grouped) beats the grouped combo warm.
+#   GROUPED=1 in the entrypoint re-enables the trio as the A/B path.
+# - NOT baked: SPEC_LAZY_PROPOSE / sliding-prefill / min-batch / num-stages — never
+#   part of a measured arm; entrypoint gates them behind AB_MEDIUM=1.
+# =============================================================================
+ENV VLLM_WONDERFUL_FLASH_GLOBAL=1 \
+    VLLM_WONDERFUL_FLASH_GLOBAL_MIN_Q=32 \
+    VLLM_WONDERFUL_GEMMA4_MTP_V2_RUNNER=1 \
+    VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D=1 \
+    VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D_ROWS=120 \
+    VLLM_WONDERFUL_TRITON_ATTN_DECODE_SEGMENTS=16
+
+# DP-inside-the-container: entrypoint launches GPU_COUNT vLLM workers (ports 8100+)
+# and execs the session-sticky router on :8000 (callers send x-session-id per
+# conversation for sticky routing; /router/stats for observability).
+COPY local_router.py /usr/local/bin/local_router.py
+COPY serve-entrypoint.sh /usr/local/bin/serve-entrypoint.sh
+RUN chmod +x /usr/local/bin/serve-entrypoint.sh && \
+    python -c "import ast; ast.parse(open('/usr/local/bin/local_router.py').read()); print('ROUTER_SYNTAX_OK')"
+
+EXPOSE 8000
+# Together: health_check_path=/health, port 8000, weights mounted at /models.
+ENTRYPOINT ["/usr/local/bin/serve-entrypoint.sh"]

@@ -1,0 +1,500 @@
+#!/usr/bin/env python3
+"""Session-sticky DP router for N vLLM workers inside one Together container.
+
+Listens on :8000 (Together's port); workers on 127.0.0.1:8100..810(N-1).
+
+Routing:
+  * x-session-id / x-conversation-id header -> consistent hash to a backend,
+    stable across requests. Guard: if the hashed backend's inflight exceeds
+    (2 * min-backend inflight + 4) when the session is FIRST seen, route the
+    session to the least-inflight backend instead and remember the override
+    (in-memory only) so the session stays sticky to the override.
+  * no session header -> least-inflight, tiebreak round-robin.
+  * non-generate paths (/v1/models, /version, ...) -> backend 0.
+
+Suffix-miss-aware routing (VLLM_ROUTER_SUFFIX_AWARE=1, default ON):
+  Every replica prewarms the shared system+tools prefix, so a session whose
+  conversation SUFFIX does not extend what its sticky backend last saw
+  ("reset"/"rewrite") has zero suffix locality -- moving it costs nothing.
+  Per session we remember a rolling-hash fingerprint of the messages array we
+  last forwarded. On each request:
+    * sticky session whose new conversation EXTENDS the stored fingerprint
+      -> keep sticky (unchanged fast path)                [sticky_hits]
+    * sticky session that does NOT extend (reset/rewrite)
+      -> route to least-inflight, re-stick + refresh fp   [suffix_miss_moves]
+    * brand-new session
+      -> route to least-inflight, stick + store fp        [new_sessions]
+  Set VLLM_ROUTER_SUFFIX_AWARE=0 to fall back to byte-identical consistent-hash
+  behavior. Malformed / unparseable bodies fall back to sticky.
+
+Prewarm-gated readiness (P1 fix, 2026-07-11):
+  A fresh Together replica must NOT enter load balancing before its shared
+  prefix is cached on every backend, otherwise scale-up serves multi-second
+  cold-prefix requests. /health therefore returns 503 until BOTH:
+    (a) every backend /health is 200, AND
+    (b) the prewarm task has reached a terminal state.
+  SAFETY VALVE (a deploy must never deadlock on a bad warmup file): the prewarm
+  task always reaches a terminal state and readiness is granted anyway (with a
+  loud log) if WARMUP_PROMPT_FILE is unset/missing, if prewarm fails, or if it
+  exceeds PREWARM_TIMEOUT_S (default 180s, timed from when all backends are
+  healthy). Only a genuine, bounded, successful prewarm keeps /health at 503
+  meanwhile; it can never wedge readiness forever.
+  Prewarm state is exposed in /router/stats.
+
+/health          -> 200 only when ALL backends /health are 200 AND prewarm is
+                    terminal (done/skipped/failed/timeout); else 503.
+/router/stats    -> per-backend inflight + assigned-session counts + overrides
+                    + suffix-aware decision counters + prewarm state.
+
+SSE responses are streamed through chunk-by-chunk, no buffering (voice TTFS).
+Every proxied response carries `x-router-backend: <idx>` for debuggability.
+"""
+import asyncio
+import hashlib
+import json
+import logging
+import os
+import time
+from collections import OrderedDict
+
+from aiohttp import ClientSession, ClientTimeout, TCPConnector, web
+
+log = logging.getLogger("router")
+logging.basicConfig(level=logging.INFO, format="[router] %(asctime)s %(levelname)s %(message)s")
+
+GPU_COUNT = int(os.getenv("GPU_COUNT", "1"))
+LISTEN_PORT = int(os.getenv("PORT", "8000"))
+BACKEND_BASE_PORT = int(os.getenv("BACKEND_BASE_PORT", "8100"))
+BACKENDS = [f"http://127.0.0.1:{BACKEND_BASE_PORT + i}" for i in range(GPU_COUNT)]
+SESSION_HEADERS = ("x-session-id", "x-conversation-id")
+GENERATE_PATHS = ("/v1/completions", "/v1/chat/completions", "/v1/embeddings", "/v1/audio")
+CHAT_PATHS = ("/v1/chat/completions",)   # paths whose body carries a `messages` array
+MAX_SESSIONS = 100_000          # in-memory map cap (evict oldest)
+OVERRIDE_SLACK = 4              # override if inflight[h] > 2*min_inflight + OVERRIDE_SLACK
+SUFFIX_AWARE = os.getenv("VLLM_ROUTER_SUFFIX_AWARE", "1").strip() not in ("0", "false", "no", "")
+WARMUP_PROMPT_FILE = os.getenv("WARMUP_PROMPT_FILE", "").strip()   # optional shared-prefix prewarm
+PREWARM_TIMEOUT_S = float(os.getenv("PREWARM_TIMEOUT_S", "180"))   # cap on warmup requests (post-health)
+# How long to wait for every backend to finish loading before prewarm gives up
+# (engine load + CUDA-graph capture is minutes; keep generous).
+WORKER_LOAD_TIMEOUT_S = float(os.getenv("WORKER_LOAD_TIMEOUT_S", "1800"))
+SERVED_MODEL_NAME = os.getenv("SERVED_MODEL_NAME", "wonderful/gemma-ttfs")
+HOP_HEADERS = {"connection", "keep-alive", "transfer-encoding", "te", "upgrade",
+               "proxy-authenticate", "proxy-authorization", "content-length", "host"}
+
+inflight = [0] * GPU_COUNT
+total_reqs = [0] * GPU_COUNT
+sessions: "OrderedDict[str, int]" = OrderedDict()   # session -> backend idx (incl. overrides)
+# session -> (n_messages, cumulative_chain_hash) of the conversation last forwarded.
+fingerprints: "OrderedDict[str, tuple]" = OrderedDict()
+override_count = 0
+# suffix-aware decision counters (exposed in /router/stats)
+sticky_hits = 0
+suffix_miss_moves = 0
+new_sessions = 0
+_rr = 0
+
+
+class PrewarmGate:
+    """State machine for prewarm-gated readiness.
+
+    States:
+      pending          -> initial; task not started / waiting for backends
+      running          -> backends healthy, firing warmup requests
+      done             -> warmup succeeded on every backend (ideal path)
+      skipped          -> no/missing WARMUP_PROMPT_FILE (valve: ready anyway)
+      failed           -> warmup errored / backends never healthy (valve)
+      timeout          -> warmup exceeded PREWARM_TIMEOUT_S (valve)
+
+    `ready` is True in every TERMINAL state -- the valve guarantees readiness is
+    eventually granted even on the failure/skip/timeout paths, so a deploy can
+    never deadlock. Only `pending`/`running` hold /health at 503.
+    """
+
+    TERMINAL = frozenset({"done", "skipped", "failed", "timeout"})
+
+    def __init__(self):
+        self.state = "pending"
+        self.detail = ""
+        self.started_at = None    # when warmup requests began (backends healthy)
+        self.finished_at = None
+
+    def mark_running(self):
+        self.state = "running"
+        self.started_at = time.time()
+
+    def _terminal(self, state, detail=""):
+        self.state = state
+        self.detail = detail
+        self.finished_at = time.time()
+
+    def mark_done(self):
+        self._terminal("done")
+
+    def mark_skipped(self, detail):
+        self._terminal("skipped", detail)
+
+    def mark_failed(self, detail):
+        self._terminal("failed", detail)
+
+    def mark_timeout(self, detail=""):
+        self._terminal("timeout", detail or f"exceeded PREWARM_TIMEOUT_S={PREWARM_TIMEOUT_S}s")
+
+    @property
+    def ready(self) -> bool:
+        return self.state in self.TERMINAL
+
+    @property
+    def elapsed(self):
+        if self.started_at is None:
+            return None
+        end = self.finished_at if self.finished_at is not None else time.time()
+        return round(end - self.started_at, 3)
+
+    def snapshot(self) -> dict:
+        return {
+            "state": self.state,
+            "ready": self.ready,
+            "detail": self.detail,
+            "warmup_file": WARMUP_PROMPT_FILE or None,
+            "timeout_s": PREWARM_TIMEOUT_S,
+            "elapsed_s": self.elapsed,
+        }
+
+
+prewarm = PrewarmGate()
+
+
+def _least_inflight() -> int:
+    global _rr
+    m = min(inflight)
+    candidates = [i for i, v in enumerate(inflight) if v == m]
+    _rr += 1
+    return candidates[_rr % len(candidates)]
+
+
+def _session_id(request: web.Request):
+    for h in SESSION_HEADERS:
+        if h in request.headers:
+            return request.headers[h]
+    return None
+
+
+def _chain_hashes(messages) -> list:
+    """Cumulative rolling md5 chain over the messages array.
+
+    Returns a list ``cum`` where ``cum[i]`` depends on ``messages[0..i]``. Two
+    conversations share a prefix of length k iff their ``cum[k-1]`` match, so a
+    new conversation EXTENDS a stored one of length L iff ``cum[L-1]`` equals
+    the stored fingerprint.
+    """
+    cum = []
+    h = hashlib.md5()
+    for m in messages:
+        try:
+            blob = json.dumps(m, sort_keys=True, separators=(",", ":"))
+        except (TypeError, ValueError):
+            blob = repr(m)
+        h.update(blob.encode("utf-8", "replace"))
+        cum.append(h.hexdigest())
+    return cum
+
+
+def _fingerprint(body: bytes, path: str):
+    """(n_messages, cumulative_hashes) for a chat body, or None if not parseable.
+
+    None => caller should fall back to sticky (malformed / non-chat body).
+    """
+    if not any(path.startswith(p) for p in CHAT_PATHS):
+        return None
+    try:
+        data = json.loads(body)
+        messages = data.get("messages")
+        if not isinstance(messages, list) or not messages:
+            return None
+        return len(messages), _chain_hashes(messages)
+    except (ValueError, AttributeError, TypeError):
+        return None
+
+
+def _remember(sess: str, target: int, fp) -> None:
+    sessions[sess] = target
+    sessions.move_to_end(sess)
+    if len(sessions) > MAX_SESSIONS:
+        sessions.popitem(last=False)
+    if fp is not None:
+        n, cum = fp
+        fingerprints[sess] = (n, cum[-1])
+        fingerprints.move_to_end(sess)
+        if len(fingerprints) > MAX_SESSIONS:
+            fingerprints.popitem(last=False)
+
+
+def _pick_backend_sticky(sess: str) -> int:
+    """Original consistent-hash + overload-override policy (SUFFIX_AWARE off)."""
+    global override_count
+    if sess in sessions:
+        sessions.move_to_end(sess)
+        return sessions[sess]
+    hashed = int.from_bytes(hashlib.md5(sess.encode()).digest()[:8], "big") % GPU_COUNT
+    target = hashed
+    if inflight[hashed] > 2 * min(inflight) + OVERRIDE_SLACK:
+        target = _least_inflight()
+        if target != hashed:
+            override_count += 1
+            log.info("session %s override: hashed=%d (inflight=%d) -> %d (inflight=%d)",
+                     sess[:32], hashed, inflight[hashed], target, inflight[target])
+    sessions[sess] = target
+    if len(sessions) > MAX_SESSIONS:
+        sessions.popitem(last=False)
+    return target
+
+
+def _pick_backend(request: web.Request, body: bytes) -> int:
+    global sticky_hits, suffix_miss_moves, new_sessions
+    sess = _session_id(request)
+    if sess is None:
+        return _least_inflight()
+
+    if not SUFFIX_AWARE:
+        return _pick_backend_sticky(sess)
+
+    fp = _fingerprint(body, request.rel_url.path)   # (n, cum) or None
+    if sess in sessions:
+        prev = fingerprints.get(sess)
+        extends = True   # default: fall back to sticky (malformed body or no stored fp)
+        if fp is not None and prev is not None:
+            prev_len, prev_fp = prev
+            _, cum = fp
+            extends = prev_len > 0 and len(cum) >= prev_len and cum[prev_len - 1] == prev_fp
+        if extends:
+            sticky_hits += 1
+            _remember(sess, sessions[sess], fp)   # keep sticky, refresh fp
+            return sessions[sess]
+        # suffix miss: zero locality -> move to least-inflight, re-stick there.
+        target = _least_inflight()
+        suffix_miss_moves += 1
+        log.info("session %s suffix-miss -> backend %d (inflight=%d)",
+                 sess[:32], target, inflight[target])
+        _remember(sess, target, fp)
+        return target
+
+    # brand-new session -> least-inflight
+    target = _least_inflight()
+    new_sessions += 1
+    _remember(sess, target, fp)
+    return target
+
+
+async def proxy(request: web.Request) -> web.StreamResponse:
+    path = request.rel_url.path_qs
+    body = await request.read()
+    if any(request.rel_url.path.startswith(p) for p in GENERATE_PATHS):
+        idx = _pick_backend(request, body)
+    else:
+        idx = 0
+    url = BACKENDS[idx] + path
+    fwd = {k: v for k, v in request.headers.items() if k.lower() not in HOP_HEADERS}
+    client: ClientSession = request.app["client"]
+    inflight[idx] += 1
+    total_reqs[idx] += 1
+    try:
+        async with client.request(request.method, url, data=body, headers=fwd) as up:
+            resp = web.StreamResponse(status=up.status)
+            for k, v in up.headers.items():
+                if k.lower() not in HOP_HEADERS:
+                    resp.headers[k] = v
+            resp.headers["x-router-backend"] = str(idx)
+            await resp.prepare(request)          # chunked; no buffering
+            async for chunk in up.content.iter_any():
+                await resp.write(chunk)           # flushes per chunk (SSE-safe)
+            await resp.write_eof()
+            return resp
+    except (asyncio.CancelledError, ConnectionResetError):
+        raise
+    except Exception as e:  # noqa: BLE001
+        log.error("proxy error to backend %d %s: %r", idx, url, e)
+        return web.json_response({"error": f"router: backend {idx} failed: {e!r}"}, status=502)
+    finally:
+        inflight[idx] -= 1
+
+
+async def _backend_healthy(client: ClientSession, b: str) -> bool:
+    try:
+        async with client.get(b + "/health", timeout=ClientTimeout(total=5)) as r:
+            return r.status == 200
+    except Exception:  # noqa: BLE001
+        return False
+
+
+async def health(request: web.Request) -> web.Response:
+    client: ClientSession = request.app["client"]
+    results = await asyncio.gather(*(_backend_healthy(client, b) for b in BACKENDS))
+    if not all(results):
+        bad = [i for i, ok in enumerate(results) if not ok]
+        return web.json_response({"unhealthy_backends": bad}, status=503)
+    if not prewarm.ready:
+        # Backends up but shared prefix not yet cached -> stay out of the LB.
+        return web.json_response(
+            {"status": "warming", "prewarm": prewarm.snapshot()}, status=503)
+    return web.Response(text="OK")
+
+
+async def stats(request: web.Request) -> web.Response:
+    per_backend_sessions = [0] * GPU_COUNT
+    for tgt in sessions.values():
+        per_backend_sessions[tgt] += 1
+    return web.json_response({
+        "backends": BACKENDS,
+        "inflight": inflight,
+        "total_requests": total_reqs,
+        "assigned_sessions": per_backend_sessions,
+        "tracked_sessions": len(sessions),
+        "overrides": override_count,
+        "suffix_aware": SUFFIX_AWARE,
+        "sticky_hits": sticky_hits,
+        "suffix_miss_moves": suffix_miss_moves,
+        "new_sessions": new_sessions,
+        "prewarm": prewarm.snapshot(),
+        "time": time.time(),
+    })
+
+
+async def _model_id(client: ClientSession, b: str) -> str:
+    try:
+        async with client.get(b + "/v1/models", timeout=ClientTimeout(total=10)) as r:
+            d = await r.json()
+            return d["data"][0]["id"]
+    except Exception:  # noqa: BLE001
+        return SERVED_MODEL_NAME
+
+
+async def _prefix_cache_stats(client: ClientSession, b: str):
+    """(hits, queries) from the backend Prometheus /metrics, or (None, None)."""
+    try:
+        async with client.get(b + "/metrics", timeout=ClientTimeout(total=10)) as r:
+            text = await r.text()
+        hits = queries = None
+        for line in text.splitlines():
+            if line.startswith("vllm:prefix_cache_hits_total"):
+                hits = float(line.rsplit(" ", 1)[1])
+            elif line.startswith("vllm:prefix_cache_queries_total"):
+                queries = float(line.rsplit(" ", 1)[1])
+        return hits, queries
+    except Exception:  # noqa: BLE001
+        return None, None
+
+
+async def _wait_healthy(client: ClientSession, idx: int, b: str) -> bool:
+    """Poll a backend /health until 200 or WORKER_LOAD_TIMEOUT_S elapses."""
+    deadline = time.time() + WORKER_LOAD_TIMEOUT_S
+    while time.time() < deadline:
+        if await _backend_healthy(client, b):
+            return True
+        await asyncio.sleep(2)
+    log.error("prewarm: backend %d (%s) not healthy within %.0fs", idx, b, WORKER_LOAD_TIMEOUT_S)
+    return False
+
+
+async def _warm_one(client: ClientSession, idx: int, b: str, prompt: str) -> None:
+    """Fire the shared-prefix prompt TWICE at one (already healthy) backend.
+
+    First request populates the prefix cache, the second confirms the hit.
+    """
+    model = await _model_id(client, b)
+    payload = {"model": model, "prompt": prompt, "max_tokens": 1,
+               "temperature": 0.0, "stream": False}
+    last = None
+    for _ in (1, 2):
+        async with client.post(b + "/v1/completions", json=payload,
+                               timeout=ClientTimeout(total=600)) as r:
+            last = await r.json()
+    usage = (last or {}).get("usage", {}) or {}
+    details = usage.get("prompt_tokens_details") or {}
+    cached = details.get("cached_tokens")
+    hits, queries = await _prefix_cache_stats(client, b)
+    log.info("prewarm backend %d done: model=%s prompt_tokens=%s cached_tokens=%s "
+             "prefix_cache_hits=%s prefix_cache_queries=%s",
+             idx, model, usage.get("prompt_tokens"), cached, hits, queries)
+
+
+async def _prewarm(app: web.Application) -> None:
+    """Drive the prewarm gate to a terminal state; readiness follows the gate.
+
+    Path (happy): wait for every backend healthy -> mark_running -> fire the
+    shared-prefix warmup at all backends within PREWARM_TIMEOUT_S -> mark_done.
+    Every failure branch is a SAFETY VALVE that still becomes terminal (ready
+    anyway) and logs loudly so a deploy can never deadlock on a bad warmup file.
+    """
+    client: ClientSession = app["client"]
+
+    if not WARMUP_PROMPT_FILE:
+        prewarm.mark_skipped("WARMUP_PROMPT_FILE unset")
+        log.warning("prewarm: WARMUP_PROMPT_FILE unset -> READY ANYWAY (no shared-prefix "
+                    "prewarm; fresh replicas may serve cold-prefix requests)")
+        return
+    if not os.path.exists(WARMUP_PROMPT_FILE):
+        prewarm.mark_skipped(f"file not found: {WARMUP_PROMPT_FILE}")
+        log.warning("prewarm: WARMUP_PROMPT_FILE %s NOT FOUND -> READY ANYWAY (no prewarm)",
+                    WARMUP_PROMPT_FILE)
+        return
+    with open(WARMUP_PROMPT_FILE) as f:
+        prompt = f.read()
+
+    healthy = await asyncio.gather(*(_wait_healthy(client, i, b) for i, b in enumerate(BACKENDS)))
+    if not all(healthy):
+        bad = [i for i, ok in enumerate(healthy) if not ok]
+        prewarm.mark_failed(f"backends never healthy: {bad}")
+        log.error("prewarm: backends %s never became healthy -> READY ANYWAY (no prewarm)", bad)
+        return
+
+    prewarm.mark_running()
+    log.info("prewarm: %d chars from %s -> %d backend(s), timeout %.0fs",
+             len(prompt), WARMUP_PROMPT_FILE, GPU_COUNT, PREWARM_TIMEOUT_S)
+    try:
+        await asyncio.wait_for(
+            asyncio.gather(*(_warm_one(client, i, b, prompt) for i, b in enumerate(BACKENDS))),
+            timeout=PREWARM_TIMEOUT_S)
+    except asyncio.TimeoutError:
+        prewarm.mark_timeout()
+        log.error("prewarm: EXCEEDED PREWARM_TIMEOUT_S=%.0fs -> READY ANYWAY "
+                  "(shared prefix may be only partially cached)", PREWARM_TIMEOUT_S)
+        return
+    except Exception as e:  # noqa: BLE001
+        prewarm.mark_failed(repr(e))
+        log.error("prewarm: FAILED %r -> READY ANYWAY (no prewarm)", e)
+        return
+    prewarm.mark_done()
+    log.info("prewarm: complete on all %d backend(s) in %.1fs -> READY",
+             GPU_COUNT, prewarm.elapsed or 0.0)
+
+
+async def _start_prewarm(app: web.Application) -> None:
+    # Background task; /health is gated on `prewarm.ready` until it finishes.
+    app["prewarm_task"] = asyncio.create_task(_prewarm(app))
+
+
+async def make_app() -> web.Application:
+    app = web.Application(client_max_size=64 * 1024 * 1024)
+    app["client"] = ClientSession(
+        connector=TCPConnector(limit=0),
+        timeout=ClientTimeout(total=None, sock_connect=10),
+        auto_decompress=False,
+    )
+    app.router.add_get("/health", health)
+    app.router.add_get("/router/stats", stats)
+    app.router.add_route("*", "/{tail:.*}", proxy)
+
+    app.on_startup.append(_start_prewarm)
+
+    async def close_client(a):
+        await a["client"].close()
+    app.on_cleanup.append(close_client)
+    return app
+
+
+if __name__ == "__main__":
+    log.info("router starting: %d backend(s) %s -> :%d (suffix_aware=%s, prewarm_file=%s, "
+             "prewarm_timeout=%.0fs)",
+             GPU_COUNT, BACKENDS, LISTEN_PORT, SUFFIX_AWARE,
+             WARMUP_PROMPT_FILE or "(none)", PREWARM_TIMEOUT_S)
+    web.run_app(make_app(), host="0.0.0.0", port=LISTEN_PORT, access_log=None)

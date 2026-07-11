@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# Serve the fully-optimized Gemma-4 31B stack (our vLLM fork), OpenAI-compatible.
+# DP-inside-the-container: GPU_COUNT workers (one per GPU, ports 8100..810N-1) behind
+# the session-sticky router local_router.py on :8000 (Together's port).
+# Env flag names verified against the fork's vllm/envs.py + model_runner.py.
+set -euo pipefail
+
+MODEL="${MODEL:-/models/gemma4-fp8}"              # RedHatAI/gemma-4-31B-it-FP8-Dynamic (mounted volume)
+DRAFT="${DRAFT:-/models/gemma4-assistant}"        # google/gemma-4-31B-it-assistant  (MTP draft; mounted)
+PORT="${PORT:-8000}"                              # router listen port (Together health/API)
+GPU_COUNT="${GPU_COUNT:-1}"                       # DP degree = number of GPUs given to the container
+BACKEND_BASE_PORT="${BACKEND_BASE_PORT:-8100}"
+MAX_NUM_SEQS="${MAX_NUM_SEQS:-24}"   # 16->24 measured 2026-07-10: c30 TTFS -9%, c30 TTFT p95 -23%, no low-rung cost
+MAX_MODEL_LEN="${MAX_MODEL_LEN:-32768}"
+
+# torch's bundled nvidia-* libs (cuBLAS/cuDNN/NCCL/etc.) must be on the loader path
+# so vllm + the standalone flash .so resolve at import time.
+NVLIBS="$(python -c 'import os,glob,nvidia; b=os.path.dirname(nvidia.__file__); print(":".join(sorted(glob.glob(os.path.join(b,"*","lib")))))' 2>/dev/null || true)"
+export LD_LIBRARY_PATH="${NVLIBS:+$NVLIBS:}/usr/local/cuda-13.0/lib64:${LD_LIBRARY_PATH:-}"
+
+# --- Runtime flags: EXACTLY the CONFIRMED shipped arm "act2m7" (rb2 bench, passed the
+#     promotion gate). No extras: SPEC_LAZY_PROPOSE and min-batch guards were never
+#     measured -> AB_MEDIUM only. ---
+export VLLM_WONDERFUL_FLASH_GLOBAL="${VLLM_WONDERFUL_FLASH_GLOBAL:-1}"                  # FA3 fp8 head-512 GLOBAL
+export VLLM_WONDERFUL_FLASH_GLOBAL_MIN_Q="${VLLM_WONDERFUL_FLASH_GLOBAL_MIN_Q:-32}"     # flash prefill-only; q=5 verify stays on 3D Triton
+export VLLM_WONDERFUL_GEMMA4_MTP_V2_RUNNER="${VLLM_WONDERFUL_GEMMA4_MTP_V2_RUNNER:-1}"  # MTP v2 runner
+export VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D="${VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D:-1}"          # split-KV q>1 verifier
+export VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D_ROWS="${VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D_ROWS:-120}"  # RULE: max_num_seqs x (K+1) = 24x5. 80 silently baked the 2D kernel into graphs >16 seqs (measured: c18-22 -4/-6% p50, -7/-9% p95; +21MB scratch). Adopted 2026-07-11 for next image build.
+export VLLM_WONDERFUL_TRITON_ATTN_DECODE_SEGMENTS="${VLLM_WONDERFUL_TRITON_ATTN_DECODE_SEGMENTS:-16}"
+# Grouped decode: OFF by default — measured act2m7 (no grouped) beats the grouped combo
+# warm (rb2). GROUPED=1 re-enables the trio as the A/B path.
+if [ "${GROUPED:-0}" = "1" ]; then
+  export VLLM_USE_GEMMA4_GROUPED_DECODE_SPECIALIZATION="${VLLM_USE_GEMMA4_GROUPED_DECODE_SPECIALIZATION:-1}"
+  export VLLM_USE_GEMMA4_GROUPED_GLOBAL_DECODE_SPECIALIZATION="${VLLM_USE_GEMMA4_GROUPED_GLOBAL_DECODE_SPECIALIZATION:-1}"
+  export VLLM_GEMMA4_GROUPED_GLOBAL_DECODE_MIN_KV_LEN="${VLLM_GEMMA4_GROUPED_GLOBAL_DECODE_MIN_KV_LEN:-2048}"
+else
+  export VLLM_USE_GEMMA4_GROUPED_DECODE_SPECIALIZATION=0
+  export VLLM_USE_GEMMA4_GROUPED_GLOBAL_DECODE_SPECIALIZATION=0
+  unset VLLM_GEMMA4_GROUPED_GLOBAL_DECODE_MIN_KV_LEN 2>/dev/null || true
+fi
+
+# Explicit: the measured arms ran with the default 8192; pin it so it can't drift.
+EXTRA_SERVE=(--max-num-batched-tokens "${MAX_NUM_BATCHED_TOKENS:-8192}")
+
+# --- MEDIUM-confidence levers (A/B-later, NOT measured). Enable with AB_MEDIUM=1. ---
+if [ "${AB_MEDIUM:-0}" = "1" ]; then
+  export VLLM_USE_GEMMA4_SLIDING_PREFILL_SPECIALIZATION=1
+  export VLLM_GEMMA4_GROUPED_DECODE_MIN_BATCH=15
+  export VLLM_WONDERFUL_TRITON_ATTN_DECODE_NUM_STAGES=1
+  export VLLM_WONDERFUL_SPEC_LAZY_PROPOSE=1
+  EXTRA_SERVE=(--max-num-batched-tokens 4096 --gpu-memory-utilization 0.94)
+fi
+
+SPEC="{\"method\":\"gemma4_mtp\",\"model\":\"${DRAFT}\",\"num_speculative_tokens\":4}"
+
+# ADOPTED 2026-07-09: kill request-1 JIT spike (1025-1728ms -> ~60ms TTFT, no steady-state cost)
+export VLLM_WONDERFUL_LONG_WARMUP="${VLLM_WONDERFUL_LONG_WARMUP:-1}"
+
+serve_args=(
+  --host 127.0.0.1
+  --served-model-name "${SERVED_MODEL_NAME:-wonderful/gemma-ttfs}"
+  --trust-remote-code
+  # P0 fix 2026-07-09: without these, ANY tool call 400s (voice agents need tools)
+  --enable-auto-tool-choice
+  --tool-call-parser gemma4
+  --kv-cache-dtype fp8_e4m3
+  --attention-backend TRITON_ATTN
+  --no-enable-flashinfer-autotune
+  --max-num-seqs "${MAX_NUM_SEQS}"
+  --max-model-len "${MAX_MODEL_LEN}"
+  --enable-prefix-caching
+  --enable-chunked-prefill
+  --speculative-config "${SPEC}"
+  "${EXTRA_SERVE[@]}"
+)
+
+# --- launch one worker per GPU on BACKEND_BASE_PORT+i, then exec the router on $PORT ---
+for i in $(seq 0 $((GPU_COUNT - 1))); do
+  wport=$((BACKEND_BASE_PORT + i))
+  echo "[entrypoint] starting worker $i on GPU $i, port $wport"
+  CUDA_VISIBLE_DEVICES=$i vllm serve "${MODEL}" --port "$wport" "${serve_args[@]}" \
+    > >(sed -u "s/^/[w$i] /") 2>&1 &
+done
+
+echo "[entrypoint] starting session-sticky router on :$PORT ($GPU_COUNT backend(s))"
+export GPU_COUNT PORT BACKEND_BASE_PORT
+exec python /usr/local/bin/local_router.py
