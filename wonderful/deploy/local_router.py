@@ -37,7 +37,11 @@ Prewarm-gated readiness (P1 fix, 2026-07-11):
   PREWARM_REQUIRED semantics (P0 review fix, 2026-07-11):
     * WARMUP_PROMPT_FILE unset -> PREWARM_REQUIRED defaults to 0: prewarm is
       skipped and readiness follows backend health alone (dev / explicitly-no-
-      prewarm mode; logged).
+      prewarm mode; logged). If PREWARM_REQUIRED is EXPLICITLY truthy while
+      WARMUP_PROMPT_FILE is unset/empty, that is a misconfiguration ->
+      terminal FAILURE (503), never a silent skip. The production image bakes
+      PREWARM_REQUIRED=1 + WARMUP_PROMPT_FILE=/models/warmup-prompt.txt so
+      required mode cannot be disabled by forgetting env vars.
     * WARMUP_PROMPT_FILE set   -> PREWARM_REQUIRED defaults to 1: a missing
       warmup file, a prewarm failure, or exceeding PREWARM_TIMEOUT_S (default
       180s, timed from when all backends are healthy) keeps /health at 503 so
@@ -90,6 +94,9 @@ PREWARM_REQUIRED = os.getenv(
 # Explicit escape hatch: allow degraded readiness on prewarm failure/timeout.
 PREWARM_ALLOW_DEGRADED = os.getenv(
     "PREWARM_ALLOW_DEGRADED", "0").strip().lower() in _TRUTHY
+# P0 review fix: second warmup request must show cached_tokens covering at least
+# this fraction of prompt_tokens (else /metrics hit-delta fallback, else FAIL).
+PREWARM_MIN_CACHED_FRACTION = float(os.getenv("PREWARM_MIN_CACHED_FRACTION", "0.9"))
 # How long to wait for every backend to finish loading before prewarm gives up
 # (engine load + CUDA-graph capture is minutes; keep generous).
 WORKER_LOAD_TIMEOUT_S = float(os.getenv("WORKER_LOAD_TIMEOUT_S", "1800"))
@@ -443,22 +450,65 @@ async def _warm_one(client: ClientSession, idx: int, b: str, prompt: str) -> Non
     """Fire the shared-prefix prompt TWICE at one (already healthy) backend.
 
     First request populates the prefix cache, the second confirms the hit.
+
+    P0 review fix (2026-07-11): a warmup that did not actually warm the prefix
+    must FAIL prewarm, not silently mark it done. This raises RuntimeError
+    (caught by _prewarm -> mark_failed) unless ALL of:
+      (a) both requests return HTTP 200;
+      (b) the second response carries evidence the prefix was hit:
+          usage.prompt_tokens_details.cached_tokens >= 90% of prompt_tokens,
+          OR (when usage lacks the field) the backend /metrics
+          vllm:prefix_cache_hits_total increased across the two requests.
     """
     model = await _model_id(client, b)
     payload = {"model": model, "prompt": prompt, "max_tokens": 1,
                "temperature": 0.0, "stream": False}
-    last = None
+    hits0, _ = await _prefix_cache_stats(client, b)
+    statuses, last = [], None
     for _ in (1, 2):
         async with client.post(b + "/v1/completions", json=payload,
                                timeout=ClientTimeout(total=600)) as r:
-            last = await r.json()
-    usage = (last or {}).get("usage", {}) or {}
+            statuses.append(r.status)
+            try:
+                last = await r.json()
+            except Exception:  # noqa: BLE001  (non-JSON error body)
+                last = None
+    if any(s != 200 for s in statuses):
+        raise RuntimeError(
+            f"backend {idx}: warmup HTTP status(es) {statuses} != 200 "
+            f"(body: {str(last)[:300]})")
+
+    usage = (last or {}).get("usage") or {}
     details = usage.get("prompt_tokens_details") or {}
     cached = details.get("cached_tokens")
-    hits, queries = await _prefix_cache_stats(client, b)
-    log.info("prewarm backend %d done: model=%s prompt_tokens=%s cached_tokens=%s "
-             "prefix_cache_hits=%s prefix_cache_queries=%s",
-             idx, model, usage.get("prompt_tokens"), cached, hits, queries)
+    prompt_tokens = usage.get("prompt_tokens")
+    hits1, queries1 = await _prefix_cache_stats(client, b)
+
+    if isinstance(cached, (int, float)) and isinstance(prompt_tokens, (int, float)) \
+            and prompt_tokens > 0:
+        frac = cached / prompt_tokens
+        if frac < PREWARM_MIN_CACHED_FRACTION:
+            raise RuntimeError(
+                f"backend {idx}: second warmup request NOT served from prefix "
+                f"cache: cached_tokens={cached}/{prompt_tokens} "
+                f"({frac:.0%} < {PREWARM_MIN_CACHED_FRACTION:.0%})")
+        log.info("prewarm backend %d done: model=%s prompt_tokens=%s cached_tokens=%s "
+                 "(%.0f%% cached) prefix_cache_hits=%s prefix_cache_queries=%s",
+                 idx, model, prompt_tokens, cached, 100 * frac, hits1, queries1)
+        return
+
+    # usage lacks cached_tokens -> fall back to /metrics prefix-cache hit delta.
+    if hits0 is not None and hits1 is not None and hits1 > hits0:
+        log.info("prewarm backend %d done (metrics fallback): model=%s "
+                 "prompt_tokens=%s cached_tokens=%s prefix_cache_hits %s -> %s "
+                 "(delta=%s) prefix_cache_queries=%s",
+                 idx, model, prompt_tokens, cached, hits0, hits1,
+                 hits1 - hits0, queries1)
+        return
+    raise RuntimeError(
+        f"backend {idx}: no prefix-cache evidence after warmup: "
+        f"usage cached_tokens={cached!r} prompt_tokens={prompt_tokens!r}, "
+        f"/metrics prefix_cache_hits {hits0!r} -> {hits1!r} (no increase)")
 
 
 async def _prewarm(app: web.Application) -> None:
@@ -474,6 +524,13 @@ async def _prewarm(app: web.Application) -> None:
     client: ClientSession = app["client"]
 
     if not WARMUP_PROMPT_FILE:
+        if prewarm.required:
+            # P1 review fix: PREWARM_REQUIRED explicitly truthy with no warmup
+            # file is a misconfiguration -> terminal FAILURE (503), never a
+            # silent skip that would let a cold replica into the LB.
+            prewarm.mark_failed("PREWARM_REQUIRED set but WARMUP_PROMPT_FILE unset/empty")
+            prewarm.log_outcome("PREWARM_REQUIRED truthy but WARMUP_PROMPT_FILE unset")
+            return
         prewarm.mark_skipped("WARMUP_PROMPT_FILE unset")
         log.warning("prewarm: WARMUP_PROMPT_FILE unset -> skipped, ready on backend "
                     "health alone (fresh replicas may serve cold-prefix requests)")
@@ -484,6 +541,12 @@ async def _prewarm(app: web.Application) -> None:
         return
     with open(WARMUP_PROMPT_FILE) as f:
         prompt = f.read()
+    if not prompt.strip():
+        # P0 review fix: an empty/whitespace-only warmup prompt warms nothing;
+        # marking done on it would pass a cold replica into the LB.
+        prewarm.mark_failed(f"warmup prompt file empty/whitespace-only: {WARMUP_PROMPT_FILE}")
+        prewarm.log_outcome(f"warmup prompt file {WARMUP_PROMPT_FILE} is empty")
+        return
 
     healthy = await asyncio.gather(*(_wait_healthy(client, i, b) for i, b in enumerate(BACKENDS)))
     if not all(healthy):

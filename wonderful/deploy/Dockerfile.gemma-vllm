@@ -147,6 +147,16 @@ ENV VLLM_WONDERFUL_FLASH_GLOBAL=1 \
     VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D_ROWS=120 \
     VLLM_WONDERFUL_TRITON_ATTN_DECODE_SEGMENTS=16
 
+# v5 (P1 review fix): prewarm-required mode is BAKED IN — production must not
+# depend on remembering env vars. The deployer places the shared-prefix prompt
+# at /models/warmup-prompt.txt on the model volume; a missing/empty file, a
+# warmup HTTP error, or missing cached_tokens evidence keeps /health at 503
+# (deploy fails visibly). PREWARM_ALLOW_DEGRADED=1 is the explicit escape hatch.
+# NOTE (past bug): baked ENV values OVERRIDE entrypoint `:-` defaults — the
+# entrypoint carries the SAME defaults below; keep both in sync.
+ENV PREWARM_REQUIRED=1 \
+    WARMUP_PROMPT_FILE=/models/warmup-prompt.txt
+
 # DP-inside-the-container: entrypoint launches GPU_COUNT vLLM workers (ports 8100+)
 # and execs the session-sticky router on :8000 (callers send x-session-id per
 # conversation for sticky routing; /router/stats for observability).

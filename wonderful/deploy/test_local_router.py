@@ -375,6 +375,160 @@ class TestPrewarmGate(RouterTestBase):
         src = open(os.path.join(_HERE, "local_router.py")).read()
         self.assertIn('"1" if WARMUP_PROMPT_FILE else "0"', src)
 
+    # ---- v5 P0/P1 review fixes ----
+
+    def test_prewarm_empty_prompt_file_required_holds_503(self):
+        # P0: an empty/whitespace-only warmup prompt warms nothing -> FAILURE.
+        g = self._run_prewarm(self._warm_ok, self._ok_health,
+                              required=True, allow_degraded=False, prompt="   \n\t")
+        self.assertEqual(g.state, "failed")
+        self.assertFalse(g.ready)
+        self.assertIn("empty", g.detail)
+
+    def test_prewarm_required_explicit_but_file_unset_fails(self):
+        # P1: PREWARM_REQUIRED truthy + WARMUP_PROMPT_FILE unset must be a
+        # terminal FAILURE (503), not a silent skip.
+        router.WARMUP_PROMPT_FILE = ""
+        router.prewarm = router.PrewarmGate(required=True, allow_degraded=False)
+        asyncio.run(router._prewarm({"client": None}))
+        self.assertEqual(router.prewarm.state, "failed")
+        self.assertFalse(router.prewarm.ready)
+        self.assertIn("WARMUP_PROMPT_FILE", router.prewarm.detail)
+
+
+class FakeResp:
+    """Async-context-manager response for the FakeClient."""
+
+    def __init__(self, status=200, body=None, text=""):
+        self.status = status
+        self._body = body
+        self._text = text
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def json(self):
+        if self._body is None:
+            raise ValueError("no json body")
+        return self._body
+
+    async def text(self):
+        return self._text
+
+
+class FakeClient:
+    """Stub aiohttp ClientSession: scripted POST responses + /metrics texts."""
+
+    def __init__(self, post_resps, metrics_texts=(), model_id="fake/model"):
+        self.post_resps = list(post_resps)
+        self.metrics_texts = list(metrics_texts)
+        self.model_id = model_id
+
+    def post(self, url, **kw):
+        return self.post_resps.pop(0)
+
+    def get(self, url, **kw):
+        if url.endswith("/v1/models"):
+            return FakeResp(200, {"data": [{"id": self.model_id}]})
+        if url.endswith("/metrics"):
+            text = self.metrics_texts.pop(0) if self.metrics_texts else ""
+            return FakeResp(200, None, text)
+        return FakeResp(404)
+
+
+def _metrics(hits, queries):
+    return (f"vllm:prefix_cache_hits_total {hits}\n"
+            f"vllm:prefix_cache_queries_total {queries}\n")
+
+
+def _ok_body(prompt_tokens=100, cached_tokens=None):
+    usage = {"prompt_tokens": prompt_tokens}
+    if cached_tokens is not None:
+        usage["prompt_tokens_details"] = {"cached_tokens": cached_tokens}
+    return {"choices": [{"text": "x"}], "usage": usage}
+
+
+class TestWarmOneValidation(RouterTestBase):
+    """P0 review fix: _warm_one must FAIL on bad status / no cache evidence."""
+
+    B = "http://127.0.0.1:8100"
+
+    def _warm(self, client):
+        asyncio.run(router._warm_one(client, 0, self.B, "shared prefix"))
+
+    def test_warmup_400_status_raises(self):
+        client = FakeClient([FakeResp(400, {"error": "bad request"}),
+                             FakeResp(400, {"error": "bad request"})])
+        with self.assertRaisesRegex(RuntimeError, r"status.*400"):
+            self._warm(client)
+
+    def test_warmup_500_status_raises(self):
+        # First request 200, second 500 -> still a failure.
+        client = FakeClient([FakeResp(200, _ok_body(100, 0)),
+                             FakeResp(500, {"error": "boom"})])
+        with self.assertRaisesRegex(RuntimeError, r"status.*500"):
+            self._warm(client)
+
+    def test_zero_cached_tokens_second_response_raises(self):
+        client = FakeClient([FakeResp(200, _ok_body(100, 0)),
+                             FakeResp(200, _ok_body(100, 0))])
+        with self.assertRaisesRegex(RuntimeError, "NOT served from prefix cache"):
+            self._warm(client)
+
+    def test_cached_below_90pct_raises(self):
+        client = FakeClient([FakeResp(200, _ok_body(100, 0)),
+                             FakeResp(200, _ok_body(100, 80))])
+        with self.assertRaisesRegex(RuntimeError, "NOT served from prefix cache"):
+            self._warm(client)
+
+    def test_happy_path_cached_tokens_present(self):
+        client = FakeClient([FakeResp(200, _ok_body(100, 0)),
+                             FakeResp(200, _ok_body(100, 96))])
+        self._warm(client)   # no raise
+
+    def test_metrics_fallback_hit_delta_accepts(self):
+        # usage lacks cached_tokens -> /metrics prefix_cache_hits delta counts.
+        client = FakeClient([FakeResp(200, _ok_body(100)),
+                             FakeResp(200, _ok_body(100))],
+                            metrics_texts=[_metrics(5, 10), _metrics(105, 210)])
+        self._warm(client)   # no raise
+
+    def test_no_cached_tokens_and_no_metrics_delta_raises(self):
+        client = FakeClient([FakeResp(200, _ok_body(100)),
+                             FakeResp(200, _ok_body(100))],
+                            metrics_texts=[_metrics(5, 10), _metrics(5, 12)])
+        with self.assertRaisesRegex(RuntimeError, "no prefix-cache evidence"):
+            self._warm(client)
+
+    def test_400_end_to_end_prewarm_failed_holds_503(self):
+        # Full _prewarm path with a real _warm_one hitting a 400 backend.
+        import tempfile as _tf
+        with _tf.NamedTemporaryFile("w", suffix=".txt", delete=False) as f:
+            f.write("shared prefix text")
+            path = f.name
+        self.addCleanup(os.unlink, path)
+        router.WARMUP_PROMPT_FILE = path
+        router.PREWARM_TIMEOUT_S = 5
+        router.BACKENDS = [self.B]
+        router.GPU_COUNT = 1
+        router.prewarm = router.PrewarmGate(required=True, allow_degraded=False)
+        client = FakeClient([FakeResp(400, {"error": "bad"}),
+                             FakeResp(400, {"error": "bad"})])
+        orig_wait = router._wait_healthy
+
+        async def _ok(c, i, b):
+            return True
+        router._wait_healthy = _ok
+        try:
+            asyncio.run(router._prewarm({"client": client}))
+        finally:
+            router._wait_healthy = orig_wait
+        self.assertEqual(router.prewarm.state, "failed")
+        self.assertFalse(router.prewarm.ready)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

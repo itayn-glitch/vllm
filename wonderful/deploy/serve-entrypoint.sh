@@ -56,6 +56,14 @@ SPEC="{\"method\":\"gemma4_mtp\",\"model\":\"${DRAFT}\",\"num_speculative_tokens
 # ADOPTED 2026-07-09: kill request-1 JIT spike (1025-1728ms -> ~60ms TTFT, no steady-state cost)
 export VLLM_WONDERFUL_LONG_WARMUP="${VLLM_WONDERFUL_LONG_WARMUP:-1}"
 
+# v5 (P1 review fix): prewarm-required by default — MUST match the Dockerfile's
+# baked ENV (baked ENV overrides these `:-` defaults; keep both in sync).
+# Deployer places the shared prefix at /models/warmup-prompt.txt; a missing or
+# empty file / failed warmup / no cached_tokens evidence holds /health at 503.
+export PREWARM_REQUIRED="${PREWARM_REQUIRED:-1}"
+export WARMUP_PROMPT_FILE="${WARMUP_PROMPT_FILE:-/models/warmup-prompt.txt}"
+export PREWARM_ALLOW_DEGRADED="${PREWARM_ALLOW_DEGRADED:-0}"
+
 serve_args=(
   --host 127.0.0.1
   --served-model-name "${SERVED_MODEL_NAME:-wonderful/gemma-ttfs}"
