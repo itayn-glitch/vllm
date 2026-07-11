@@ -157,6 +157,12 @@ ENV VLLM_WONDERFUL_FLASH_GLOBAL=1 \
 ENV PREWARM_REQUIRED=1 \
     WARMUP_PROMPT_FILE=/models/warmup-prompt.txt
 
+# v5: K=3 PROMOTED over K=4 for TTFS (static-K ladder 2026-07-11: K3 beats K4
+# at c5/c8/c15 TTFS p50 -2.6/-4.7/-9.1%, 3/4-seed consistent; +4-6% total_p50
+# accepted — TTFS-first SLA). NUM_SPEC=4 re-selects K4 for total_p50/tool-done.
+# Kept in sync with the entrypoint `:-3` default (baked ENV overrides it).
+ENV NUM_SPEC=3
+
 # DP-inside-the-container: entrypoint launches GPU_COUNT vLLM workers (ports 8100+)
 # and execs the session-sticky router on :8000 (callers send x-session-id per
 # conversation for sticky routing; /router/stats for observability).

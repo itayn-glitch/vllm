@@ -51,7 +51,14 @@ if [ "${AB_MEDIUM:-0}" = "1" ]; then
   EXTRA_SERVE=(--max-num-batched-tokens 4096 --gpu-memory-utilization 0.94)
 fi
 
-SPEC="{\"method\":\"gemma4_mtp\",\"model\":\"${DRAFT}\",\"num_speculative_tokens\":4}"
+# K=3 PROMOTED over K=4 for TTFS (static-K ladder, 2026-07-11,
+# results/static-k-ladder/: K3 beats K4 at c5/c8/c15 TTFS p50 by
+# -2.6/-4.7/-9.1% with 3/4-seed consistency; cost +4-6% total_p50 —
+# TTFS-first SLA wins per standing priority). NUM_SPEC=4 re-selects K4
+# (the total_p50 / tool-done choice). ROWS=120 still covers 24x(3+1)=96.
+# Dockerfile bakes ENV NUM_SPEC=3 — keep both in sync (baked ENV overrides :-).
+NUM_SPEC="${NUM_SPEC:-3}"
+SPEC="{\"method\":\"gemma4_mtp\",\"model\":\"${DRAFT}\",\"num_speculative_tokens\":${NUM_SPEC}}"
 
 # ADOPTED 2026-07-09: kill request-1 JIT spike (1025-1728ms -> ~60ms TTFT, no steady-state cost)
 export VLLM_WONDERFUL_LONG_WARMUP="${VLLM_WONDERFUL_LONG_WARMUP:-1}"
