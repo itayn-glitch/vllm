@@ -1,0 +1,124 @@
+diff --git a/a/vllm/envs.py b/b/vllm/envs.py
+old mode 100755
+new mode 100644
+index 863bfc3..30c3b25
+--- a/a/vllm/envs.py
++++ b/b/vllm/envs.py
+@@ -102,6 +102,7 @@ if TYPE_CHECKING:
+     VLLM_WONDERFUL_TRITON_ATTN_DECODE_NUM_WARPS: int | None = None
+     VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D: bool = False
+     VLLM_WONDERFUL_FLASH_GLOBAL: bool = True
++    VLLM_WONDERFUL_FLASH_GLOBAL_MIN_Q: int = 32
+     VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D_ROWS: int = 0
+     VLLM_GPU_SYNC_CHECK: Literal["warn", "error"] | None = None
+     MAX_JOBS: str | None = None
+@@ -653,6 +654,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     "VLLM_WONDERFUL_FLASH_GLOBAL": lambda: bool(
+         int(os.getenv("VLLM_WONDERFUL_FLASH_GLOBAL", "1"))
+     ),
++    "VLLM_WONDERFUL_FLASH_GLOBAL_MIN_Q": lambda: int(
++        os.getenv("VLLM_WONDERFUL_FLASH_GLOBAL_MIN_Q", "32")
++    ),
+     "VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D_ROWS": lambda: int(
+         os.getenv("VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D_ROWS", "0")
+     ),
+diff --git a/a/vllm/v1/attention/backends/triton_attn.py b/b/vllm/v1/attention/backends/triton_attn.py
+index 4b32942..814c0d7 100644
+--- a/a/vllm/v1/attention/backends/triton_attn.py
++++ b/b/vllm/v1/attention/backends/triton_attn.py
+@@ -578,6 +578,7 @@ class TritonAttentionImpl(AttentionImpl):
+         self._grouped_global_decode_attempts = 0
+         self._grouped_global_decode_hits = 0
+         self._grouped_global_decode_first_hit_logged = False
++        self._grouped_global_decode_first_miss_logged = False
+         self._grouped_global_decode_min_kv_len = max(
+             0, envs.VLLM_GEMMA4_GROUPED_GLOBAL_DECODE_MIN_KV_LEN
+         )
+@@ -746,7 +747,13 @@ class TritonAttentionImpl(AttentionImpl):
+                 softmax_segm_expsum=softmax_segm_expsum,
+             )
+             self._record_grouped_global_decode_result(
+-                grouped_global_hit, max_seqlen_q, max_seqlen_k
++                grouped_global_hit,
++                max_seqlen_q,
++                max_seqlen_k,
++                num_q_heads=q_view.shape[1],
++                num_kv_heads=key_cache.shape[2],
++                head_dim=q_view.shape[2],
++                is_kv_shared=self.kv_sharing_target_layer_name is not None,
+             )
+             if grouped_global_hit:
+                 return output
+@@ -840,13 +847,21 @@ class TritonAttentionImpl(AttentionImpl):
+             and self.attn_type == AttentionType.DECODER
+             and key_cache.shape[-1] == 512
+             and self.sliding_window == (-1, -1)
+-            and max_seqlen_q > 1
++            and max_seqlen_q >= envs.VLLM_WONDERFUL_FLASH_GLOBAL_MIN_Q
+             and key_cache.dtype == self.fp8_dtype
+             and attn_metadata.causal is True
+             and self._kv_quant_mode == KVQuantMode.FP8_PER_TENSOR
+             and not self._is_per_token_head_quant
+         ):
+             from flash_attn_interface import _flash_attn_forward as _flash_global_fwd
++            self._flash_global_fire_count = (
++                getattr(self, "_flash_global_fire_count", 0) + 1
++            )
++            if self._flash_global_fire_count % 100 == 1:
++                logger.info(
++                    "FLASH_GLOBAL fired count=%d max_seqlen_q=%d max_seqlen_k=%d",
++                    self._flash_global_fire_count, max_seqlen_q, max_seqlen_k,
++                )
+             _q = query[:num_actual_tokens]
+             if _q.dtype == self.fp8_dtype:
+                 _q = _q.to(torch.bfloat16) * layer._q_scale_float
+@@ -1004,18 +1019,47 @@ class TritonAttentionImpl(AttentionImpl):
+         hit: bool,
+         max_seqlen_q: int,
+         max_seqlen_k: int,
++        num_q_heads: int = -1,
++        num_kv_heads: int = -1,
++        head_dim: int = -1,
++        is_kv_shared: bool = False,
+     ) -> None:
++        # ``is_kv_shared`` is True for the Gemma4 MTP drafter's attention
++        # layers (their KV comes from the target via kv_sharing_target_layer_name)
++        # and False for the target's own layers -- this lets the drafter's
++        # split-KV hit/miss be distinguished in the logs (item #2 "measure
++        # first"). Shape is logged so a miss reveals whether the drafter's
++        # (q_heads, kv_heads, head_dim) tuple is what the guard rejected.
+         self._grouped_global_decode_attempts += 1
++        role = "draft" if is_kv_shared else "target"
+         if hit:
+             self._grouped_global_decode_hits += 1
+             if not self._grouped_global_decode_first_hit_logged:
+                 self._grouped_global_decode_first_hit_logged = True
+                 logger.info(
+-                    "Gemma4 grouped global decode specialization first hit: "
+-                    "q_len=%d kv_len=%d",
++                    "Gemma4 grouped global decode specialization first hit "
++                    "[%s]: q_len=%d kv_len=%d q_heads=%d kv_heads=%d head_dim=%d",
++                    role,
+                     max_seqlen_q,
+                     max_seqlen_k,
++                    num_q_heads,
++                    num_kv_heads,
++                    head_dim,
+                 )
++        elif not self._grouped_global_decode_first_miss_logged:
++            self._grouped_global_decode_first_miss_logged = True
++            logger.info(
++                "Gemma4 grouped global decode specialization first miss "
++                "[%s]: q_len=%d kv_len=%d q_heads=%d kv_heads=%d head_dim=%d "
++                "(guard rejected; set VLLM_WONDERFUL_DRAFT_GROUPED=1 to widen "
++                "the head-count allowlist for the drafter)",
++                role,
++                max_seqlen_q,
++                max_seqlen_k,
++                num_q_heads,
++                num_kv_heads,
++                head_dim,
++            )
+ 
+         interval = self._grouped_decode_log_interval
+         if interval == 0 or self._grouped_global_decode_attempts % interval != 0:

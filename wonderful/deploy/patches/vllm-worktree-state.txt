@@ -1,0 +1,2 @@
+vllm-src: git-archive tarball of 401417d30491d1272c24aef43e26db342adce1da + gemma-vllm.patch applied; NO .git dir on box (git archive transfer). Diff vs pristine 401417d captured in gemma-vllm.patch (built 2026-07-09 via difftmp compare).
+confirmed: ctx/vllm-src has no .git

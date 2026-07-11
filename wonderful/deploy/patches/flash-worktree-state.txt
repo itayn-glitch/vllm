@@ -1,0 +1,28 @@
+HEAD: cf5564a2627ca3e8b61d4e19d4d0d52ad87297f4
+branch: wonderful/hopper-head512
+ M hopper/instantiations/flash_fwd_hdimall_bf16_packgqa_sm90.cu
+ M hopper/instantiations/flash_fwd_hdimall_bf16_paged_sm90.cu
+ M hopper/instantiations/flash_fwd_hdimall_bf16_paged_softcap_sm90.cu
+ M hopper/instantiations/flash_fwd_hdimall_bf16_paged_split_sm90.cu
+ M hopper/instantiations/flash_fwd_hdimall_bf16_paged_split_softcap_sm90.cu
+ M hopper/instantiations/flash_fwd_hdimall_bf16_sm90.cu
+ M hopper/instantiations/flash_fwd_hdimall_bf16_softcap_packgqa_sm90.cu
+ M hopper/instantiations/flash_fwd_hdimall_bf16_softcap_sm90.cu
+ M hopper/instantiations/flash_fwd_hdimall_bf16_split_sm90.cu
+ M hopper/instantiations/flash_fwd_hdimall_bf16_split_softcap_sm90.cu
+ M hopper/mainloop_fwd_sm90_tma_gmma_ws.hpp
+ M hopper/setup.py
+?? hopper/instantiations/flash_fwd_hdim512_bf16_dequantkv_paged_sm90.cu
+?? hopper/instantiations/flash_fwd_hdim512_bf16_dequantkv_paged_softcap_sm90.cu
+?? hopper/instantiations/flash_fwd_hdim512_bf16_dequantkv_paged_split_sm90.cu
+?? hopper/instantiations/flash_fwd_hdim512_bf16_dequantkv_paged_split_softcap_sm90.cu
+?? hopper/instantiations/flash_fwd_hdim512_bf16_packgqa_sm90.cu
+?? hopper/instantiations/flash_fwd_hdim512_bf16_paged_sm90.cu
+?? hopper/instantiations/flash_fwd_hdim512_bf16_paged_softcap_sm90.cu
+?? hopper/instantiations/flash_fwd_hdim512_bf16_paged_split_sm90.cu
+?? hopper/instantiations/flash_fwd_hdim512_bf16_paged_split_softcap_sm90.cu
+?? hopper/instantiations/flash_fwd_hdim512_bf16_sm90.cu
+?? hopper/instantiations/flash_fwd_hdim512_bf16_softcap_packgqa_sm90.cu
+?? hopper/instantiations/flash_fwd_hdim512_bf16_softcap_sm90.cu
+?? hopper/instantiations/flash_fwd_hdim512_bf16_split_sm90.cu
+?? hopper/instantiations/flash_fwd_hdim512_bf16_split_softcap_sm90.cu
