@@ -84,6 +84,11 @@ CHAT_PATHS = ("/v1/chat/completions",)   # paths whose body carries a `messages`
 MAX_SESSIONS = 100_000          # in-memory map cap (evict oldest)
 OVERRIDE_SLACK = 4              # override if inflight[h] > 2*min_inflight + OVERRIDE_SLACK
 SUFFIX_AWARE = os.getenv("VLLM_ROUTER_SUFFIX_AWARE", "1").strip() not in ("0", "false", "no", "")
+# Host-overhead trim: run the router's event loop on uvloop (default ON). The
+# in-container router hop fans out N concurrent SSE streams on a single event
+# loop; uvloop cuts per-callback scheduling overhead vs stock asyncio, shrinking
+# the client-vs-server TTFT gap under concurrency. Reversible via env.
+USE_UVLOOP = os.getenv("VLLM_ROUTER_UVLOOP", "1").strip().lower() not in ("0", "false", "no", "")
 WARMUP_PROMPT_FILE = os.getenv("WARMUP_PROMPT_FILE", "").strip()   # optional shared-prefix prewarm
 PREWARM_TIMEOUT_S = float(os.getenv("PREWARM_TIMEOUT_S", "180"))   # cap on warmup requests (post-health)
 _TRUTHY = ("1", "true", "yes", "on")
@@ -600,7 +605,27 @@ async def make_app() -> web.Application:
     return app
 
 
+def _install_uvloop() -> str:
+    """Install uvloop as the asyncio event-loop policy if enabled and available.
+
+    Returns a short status string for logging. Falls back silently to stock
+    asyncio if uvloop is unavailable, so the router never fails to start.
+    """
+    if not USE_UVLOOP:
+        return "asyncio (disabled)"
+    try:
+        import uvloop
+
+        asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
+        return "uvloop"
+    except Exception as e:  # noqa: BLE001
+        log.warning("uvloop requested but unavailable (%r); using stock asyncio", e)
+        return "asyncio (fallback)"
+
+
 if __name__ == "__main__":
+    _loop_impl = _install_uvloop()
+    log.info("router event loop: %s", _loop_impl)
     log.info("router starting: %d backend(s) %s -> :%d (suffix_aware=%s, prewarm_file=%s, "
              "prewarm_timeout=%.0fs, prewarm_required=%s, allow_degraded=%s)",
              GPU_COUNT, BACKENDS, LISTEN_PORT, SUFFIX_AWARE,
