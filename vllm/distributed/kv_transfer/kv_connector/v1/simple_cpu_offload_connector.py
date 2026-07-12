@@ -86,6 +86,20 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
             )
             return
 
+        # Boot-time host-RAM validation (finding #2): the whole pinned pool is
+        # allocated up-front and is non-swappable. In a DP deployment each of
+        # the ``data_parallel_size`` engines independently pins
+        # ``world_size * cpu_capacity_per_rank`` bytes on the SAME box, so the
+        # box-wide pinned total must fit host RAM. cpu_bytes_to_use is
+        # DP-unaware, so enforce it here (config-only, before any allocation).
+        allow_undersized = bool(extra_config.get("allow_undersized_pool", False))
+        self._validate_host_ram(
+            vllm_config,
+            cpu_capacity_per_rank,
+            world_size,
+            allow_oversized=bool(extra_config.get("allow_host_ram_overcommit", False)),
+        )
+
         logger.info(
             "SimpleCPUOffloadConnector: role=%s, "
             "per_rank=%.2f GB, world_size=%d, mode=%s",
@@ -110,9 +124,69 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
                 hash_block_size=hash_block_size,
                 lazy_offload=lazy_offload,
             )
+            # Pool must exceed GPU-KV or offload is pointless: a DRAM pool
+            # smaller than GPU-KV gets churn-evicted before/as the GPU copy,
+            # so page-in never hits -> silent thrash (finding #2, measured:
+            # a 64GB pool vs 72GB GPU-KV had every resume MISS). Fail fast.
+            num_gpu_blocks = kv_cache_config.num_blocks
+            num_cpu_blocks = self.scheduler_manager.num_cpu_blocks
+            if num_cpu_blocks < num_gpu_blocks and not allow_undersized:
+                raise ValueError(
+                    "SimpleCPUOffloadConnector: DRAM pool must exceed GPU-KV. "
+                    f"Derived {num_cpu_blocks} CPU blocks < {num_gpu_blocks} "
+                    "GPU-KV blocks; a smaller pool is churn-evicted before "
+                    "page-in and never hits (pointless offload). Increase "
+                    "--kv-offloading-size (recommend 2-3x GPU-KV bytes) or set "
+                    "kv_connector_extra_config.allow_undersized_pool=true to "
+                    "override."
+                )
         elif role == KVConnectorRole.WORKER:
             self.worker_handler = SimpleCPUOffloadWorker(
                 vllm_config, kv_cache_config, cpu_capacity_per_rank
+            )
+
+    @staticmethod
+    def _read_mem_total_bytes() -> int | None:
+        """Total host RAM in bytes from /proc/meminfo, or None if unreadable
+        (e.g. non-Linux) so the check degrades to a no-op."""
+        try:
+            with open("/proc/meminfo") as f:
+                for line in f:
+                    if line.startswith("MemTotal:"):
+                        return int(line.split()[1]) * 1024  # kB -> bytes
+        except (OSError, ValueError, IndexError):
+            return None
+        return None
+
+    # Fraction of host RAM the box-wide pinned pool may consume; leaves
+    # headroom for weights host-copies, page cache, and the OS.
+    HOST_RAM_FRACTION = 0.65
+
+    def _validate_host_ram(
+        self,
+        vllm_config: VllmConfig,
+        cpu_capacity_per_rank: int,
+        world_size: int,
+        allow_oversized: bool,
+    ) -> None:
+        mem_total = self._read_mem_total_bytes()
+        if mem_total is None:
+            return
+        dp_size = vllm_config.parallel_config.data_parallel_size
+        box_pinned = dp_size * world_size * cpu_capacity_per_rank
+        budget = int(self.HOST_RAM_FRACTION * mem_total)
+        if box_pinned > budget and not allow_oversized:
+            raise ValueError(
+                "SimpleCPUOffloadConnector: box-wide pinned DRAM pool "
+                f"{box_pinned / (1024**3):.1f} GB "
+                f"(DP={dp_size} x world_size={world_size} x "
+                f"{cpu_capacity_per_rank / (1024**3):.1f} GB/rank) exceeds "
+                f"{self.HOST_RAM_FRACTION:.0%} of MemTotal "
+                f"({budget / (1024**3):.1f} GB of "
+                f"{mem_total / (1024**3):.1f} GB). Pinned RAM is "
+                "non-swappable; oversizing risks the host OOM-killer. Reduce "
+                "--kv-offloading-size or set "
+                "kv_connector_extra_config.allow_host_ram_overcommit=true."
             )
 
     # --- Worker-side methods ---
