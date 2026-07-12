@@ -1022,8 +1022,9 @@ if wait -n "${pids[@]}"; then ec=0; else ec=$?; fi
 echo "SUPERVISOR_SAW_EXIT code=$ec"
 shutdown
 wait 2>/dev/null || true
-# prove zero unreaped children of THIS shell remain
-leftover=$(pgrep -P $$ | wc -l | tr -d ' ')
+# prove zero unreaped children of THIS shell remain (-x sleep: the workers;
+# a bare `pgrep -P $$` would count this command-substitution subshell itself)
+leftover=$(pgrep -P $$ -x sleep | wc -l | tr -d ' ')
 echo "LEFTOVER_CHILDREN=$leftover"
 echo "ALL_REAPED_EXIT=$ec"
 exit "$ec"
