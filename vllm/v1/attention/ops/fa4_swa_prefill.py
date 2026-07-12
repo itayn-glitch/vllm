@@ -1,14 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
 """FA4 (CuTeDSL SM90) bf16 Arm-A kernel for the Gemma-4 SWA cold-prefill path.
 
-The FA4 Arm-A kernel is bf16-only and, on this stack, its fast path is the
-*contiguous / varlen bf16* layout (3.7-9.7x over the promoted Triton SWA kernel
-at head_dim=256, window=1024, GQA 32:16). Our KV cache is fp8_e4m3 with
-block_size=16; the kernel's paged-TMA path needs page_size=64 and bf16, so we
-cannot read the fp8 paged cache directly. This module therefore dequant-gathers
-the fp8 paged K/V of each sequence into a contiguous bf16 varlen buffer and
-routes to ``flash_attn_varlen_func``. Q is dequantized to bf16 the same way the
-promoted flash-global branch already does.
+The FA4 Arm-A kernel is bf16-only and its fast path is the *contiguous / varlen
+bf16* layout (3.7-9.7x over the promoted Triton SWA kernel at head_dim=256,
+window=1024, GQA 32:16). Our KV cache is fp8_e4m3 with block_size=16; the
+kernel's paged-TMA path needs page_size=64 and bf16, so we cannot read the fp8
+paged cache directly. This module dequant-gathers the fp8 paged K/V into
+contiguous bf16 varlen scratch and routes to ``flash_attn_varlen_func``.
+
+Perf-critical design (box-measured, results/fa4-integ):
+- **SWA-union crop**: only the tokens the window can see are gathered —
+  per sequence ``[max(0, seq_len - q_len - window_left), seq_len)`` — cutting
+  the gather ~6x at a 9.7k prompt. The cropped ranges are precomputed in
+  ``TritonAttentionMetadataBuilder.build`` (host-side seq lens, no device
+  syncs on the hot path).
+- **Fused gather+dequant**: one Triton kernel reads the block table and writes
+  bf16 K *and* V directly into reusable scratch (allocated once, grown on
+  demand) — no index_select / cast / mul transients per layer.
+- **No silent fallback**: the precomputed indices are required; the caller's
+  eligibility predicate must route to Triton when they are absent.
 
 Only the large-q SWA *prefill* is routed here (occupancy-bound win); small-q
 decode/verify stays on the promoted Triton two-regime kernel (latency-bound).
@@ -17,10 +27,17 @@ Gated by ``VLLM_WONDERFUL_FA4_SWA_PREFILL`` (default off).
 from __future__ import annotations
 
 import torch
+import triton
+import triton.language as tl
 
 # Cached kernel handle (import is lazy: the standalone FA4 CuTeDSL build is only
 # present on serving images, not in CI).
 _fa4_varlen = None
+
+# Reusable bf16 K/V scratch, keyed by (device, num_kv_heads, head_dim); grown
+# on demand, never shrunk. Prefill is eager and single-stream per engine, so a
+# single scratch pair per geometry is safe to reuse across layers and steps.
+_scratch: dict = {}
 
 
 def _get_fa4_varlen():
@@ -31,35 +48,54 @@ def _get_fa4_varlen():
     return _fa4_varlen
 
 
-def _dequant_gather_kv(
-    cache: torch.Tensor,
-    block_table: torch.Tensor,
-    seq_ids: torch.Tensor,
-    within_pos: torch.Tensor,
-    scale: float,
-    block_size: int,
-) -> torch.Tensor:
-    """Reconstruct a contiguous bf16 varlen tensor from the fp8 paged cache.
+def _get_scratch(
+    total: int, num_kv_heads: int, head_dim: int, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor]:
+    key = (device, num_kv_heads, head_dim)
+    buf = _scratch.get(key)
+    if buf is None or buf[0].shape[0] < total:
+        cap = max(total, 4096)
+        cap = 1 << (cap - 1).bit_length()  # round up to pow2 to avoid regrowth
+        k = torch.empty(
+            cap, num_kv_heads, head_dim, device=device, dtype=torch.bfloat16
+        )
+        v = torch.empty_like(k)
+        buf = (k, v)
+        _scratch[key] = buf
+    return buf[0][:total], buf[1][:total]
 
-    Args:
-        cache: fp8 paged cache ``[num_blocks, block_size, num_kv_heads, head_dim]``.
-        block_table: ``[num_seqs, max_blocks]`` int32 logical->physical block map.
-        seq_ids: ``[total_k]`` per-token sequence index.
-        within_pos: ``[total_k]`` per-token position within its sequence.
-        scale: per-tensor fp8 dequant scale (``layer._k_scale_float`` etc.).
-        block_size: KV cache block size (16 on this stack).
 
-    Returns:
-        ``[total_k, num_kv_heads, head_dim]`` bf16 dequantized KV.
-    """
-    num_blocks, bs, num_kv_heads, head_dim = cache.shape
-    flat = cache.view(num_blocks * bs, num_kv_heads, head_dim)
-    logical_blk = torch.div(within_pos, block_size, rounding_mode="floor")
-    within_blk = within_pos - logical_blk * block_size
-    phys_blk = block_table[seq_ids, logical_blk].to(torch.long)
-    phys_slot = phys_blk * block_size + within_blk
-    gathered = flat.index_select(0, phys_slot)  # fp8, [total_k, H, D]
-    return gathered.to(torch.bfloat16).mul_(scale)
+@triton.jit
+def _gather_dequant_kv_kernel(
+    k_cache_ptr,
+    v_cache_ptr,
+    k_out_ptr,
+    v_out_ptr,
+    seq_ids_ptr,
+    within_pos_ptr,
+    block_table_ptr,
+    k_scale,
+    v_scale,
+    bt_stride0,
+    cache_block_stride,
+    BLOCK_SIZE: tl.constexpr,  # KV cache block size (tokens per block)
+    HD: tl.constexpr,          # num_kv_heads * head_dim (contiguous per slot)
+    CHUNK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    sid = tl.load(seq_ids_ptr + pid)
+    pos = tl.load(within_pos_ptr + pid)
+    lblk = pos // BLOCK_SIZE
+    wblk = pos % BLOCK_SIZE
+    phys = tl.load(block_table_ptr + sid * bt_stride0 + lblk).to(tl.int64)
+    src = phys * cache_block_stride + wblk * HD
+    dst = pid.to(tl.int64) * HD
+    for c in tl.static_range(HD // CHUNK):
+        offs = c * CHUNK + tl.arange(0, CHUNK)
+        kv = tl.load(k_cache_ptr + src + offs).to(tl.float32) * k_scale
+        tl.store(k_out_ptr + dst + offs, kv.to(tl.bfloat16))
+        vv = tl.load(v_cache_ptr + src + offs).to(tl.float32) * v_scale
+        tl.store(v_out_ptr + dst + offs, vv.to(tl.bfloat16))
 
 
 def fa4_swa_prefill_attention(
@@ -69,7 +105,6 @@ def fa4_swa_prefill_attention(
     value_cache: torch.Tensor,
     out: torch.Tensor,
     cu_seqlens_q: torch.Tensor,
-    seqused_k: torch.Tensor,
     max_seqlen_q: int,
     max_seqlen_k: int,
     block_table: torch.Tensor,
@@ -80,24 +115,29 @@ def fa4_swa_prefill_attention(
     window_left: int,
     softcap: float,
     sinks: torch.Tensor | None,
-    gather_seq_ids: torch.Tensor | None = None,
-    within_pos: torch.Tensor | None = None,
-    cu_seqlens_k: torch.Tensor | None = None,
+    gather_seq_ids: torch.Tensor,
+    within_pos: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    seqused_k: torch.Tensor,
 ) -> None:
     """Route a Gemma-4 SWA prefill batch through FA4 Arm-A (bf16).
 
-    Dequant-gathers fp8 paged K/V into contiguous bf16 varlen buffers, dequants Q
-    to bf16, and calls ``flash_attn_varlen_func`` with a left window. Writes the
-    result in place into ``out``. Runs eager (prefill is not CUDA-graph captured).
+    All gather indices are the SWA-union-cropped tensors precomputed in
+    ``TritonAttentionMetadataBuilder.build`` (required — the caller's gate must
+    exclude batches without them): ``gather_seq_ids``/``within_pos`` index the
+    fp8 paged cache per cropped token, ``cu_seqlens_k``/``seqused_k`` describe
+    the *cropped* K lengths. Causal masking in FA4 varlen is bottom-right
+    aligned, so cropping the window prefix (and chunked prefill generally)
+    keeps query/key alignment exact.
 
-    ``gather_seq_ids``/``within_pos``/``cu_seqlens_k`` are the gather indices
-    precomputed in ``TritonAttentionMetadataBuilder.build`` (fast path, no host
-    syncs); if any is None a slow per-call construction is used (measured flat
-    ~0.6-0.8 ms tax — acceptable only as a fallback).
+    Writes the result in place into ``out``. Runs eager (prefill is not
+    CUDA-graph captured).
     """
     fa4_varlen = _get_fa4_varlen()
     device = query.device
-    block_size = key_cache.shape[1]
+    num_blocks, block_size, num_kv_heads, head_dim = key_cache.shape
+    hd = num_kv_heads * head_dim
+    total = gather_seq_ids.shape[0]
 
     # Q -> bf16 (dequant if the query was fp8-quantized).
     q = query
@@ -106,39 +146,25 @@ def fa4_swa_prefill_attention(
     elif q.dtype != torch.bfloat16:
         q = q.to(torch.bfloat16)
 
-    # Per-token (seq_id, within-seq pos) index for the varlen K/V gather.
-    # Fast path: indices precomputed in TritonAttentionMetadataBuilder.build.
-    # Fallback: per-call construction — the .item() host-sync +
-    # repeat_interleave/arange measured a flat ~0.6-0.8 ms tax on the box
-    # (results/fa4-integ), which erases the FA4 win at short prefill (S~1k);
-    # kept only for robustness (e.g. metadata built by a different builder).
-    if (
-        gather_seq_ids is not None
-        and within_pos is not None
-        and cu_seqlens_k is not None
-    ):
-        seq_ids = gather_seq_ids
-    else:
-        lens = seqused_k.to(torch.long)
-        num_seqs = lens.shape[0]
-        total_k = int(lens.sum().item())
-        cu_seqlens_k = torch.zeros(
-            num_seqs + 1, device=device, dtype=torch.int32
-        )
-        cu_seqlens_k[1:] = lens.cumsum(0).to(torch.int32)
-        seq_ids = torch.repeat_interleave(
-            torch.arange(num_seqs, device=device), lens
-        )
-        within_pos = (
-            torch.arange(total_k, device=device)
-            - cu_seqlens_k[seq_ids].to(torch.long)
-        )
+    k_bf16, v_bf16 = _get_scratch(total, num_kv_heads, head_dim, device)
 
-    k_bf16 = _dequant_gather_kv(
-        key_cache, block_table, seq_ids, within_pos, k_scale, block_size
-    )
-    v_bf16 = _dequant_gather_kv(
-        value_cache, block_table, seq_ids, within_pos, v_scale, block_size
+    # Fused gather + dequant of the cropped K/V union (one launch, K and V).
+    _gather_dequant_kv_kernel[(total,)](
+        key_cache,
+        value_cache,
+        k_bf16,
+        v_bf16,
+        gather_seq_ids,
+        within_pos,
+        block_table,
+        k_scale,
+        v_scale,
+        block_table.stride(0),
+        key_cache.stride(0),
+        BLOCK_SIZE=block_size,
+        HD=hd,
+        CHUNK=1024,
+        num_warps=8,
     )
 
     learnable_sink = None

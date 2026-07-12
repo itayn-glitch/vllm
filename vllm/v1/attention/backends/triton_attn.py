@@ -108,11 +108,16 @@ class TritonAttentionMetadata:
     mm_prefix_range_tensor: torch.Tensor | None = None
 
     # FA4 SWA-prefill gather indices, precomputed in the builder from host-side
-    # seq_lens (no device syncs on the forward hot path). Only populated on
-    # prefill-shaped batches when VLLM_WONDERFUL_FA4_SWA_PREFILL is on.
-    fa4_gather_seq_ids: torch.Tensor | None = None  # [total_k] int64
-    fa4_within_pos: torch.Tensor | None = None      # [total_k] int64
-    fa4_cu_seqlens_k: torch.Tensor | None = None    # [num_seqs+1] int32
+    # seq lens (no device syncs on the forward hot path), CROPPED to the SWA
+    # union each query chunk can see: per seq [max(0, seq_len - q_len - W), seq_len).
+    # Only populated on prefill-shaped batches when VLLM_WONDERFUL_FA4_SWA_PREFILL
+    # is on and this builder's KV group is sliding-window. Absence of these
+    # fields makes the batch ineligible for FA4 (no slow fallback).
+    fa4_gather_seq_ids: torch.Tensor | None = None  # [total_cropped] int64
+    fa4_within_pos: torch.Tensor | None = None      # [total_cropped] int64 (absolute)
+    fa4_cu_seqlens_k: torch.Tensor | None = None    # [num_seqs+1] int32 (cropped)
+    fa4_seqused_k: torch.Tensor | None = None       # [num_seqs] int32 (cropped)
+    fa4_max_seqlen_k: int = 0                       # max cropped K len
 
 
 class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMetadata]):
@@ -300,37 +305,55 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
                 mm_ranges, num_reqs, seq_lens.device
             )
 
-        # FA4 SWA-prefill: precompute the fp8-paged->bf16-varlen gather indices
-        # here, where seq_lens are known on host — the naive per-forward-call
+        # FA4 SWA-prefill: precompute the fp8-paged->bf16 gather indices here,
+        # where seq lens are known on host — the naive per-forward-call
         # construction measured a flat ~0.6-0.8 ms host-sync tax (.item() +
         # repeat_interleave sizing) that erased the FA4 win at short prefill.
+        # The gather is CROPPED to the SWA union each query chunk can see
+        # (per seq [max(0, seq_len - q_len - window_left), seq_len)) — the
+        # full-seq gather read/wrote ~6x excess bytes at a 9.7k prompt.
         # Prefill batches are never CUDA-graph captured (capture is uniform
         # decode, max_query_len = 1 + num_spec < MIN_Q), so this stays eager.
+        sliding_window = getattr(self.kv_cache_spec, "sliding_window", None)
         if (
             envs.VLLM_WONDERFUL_FA4_SWA_PREFILL
+            and sliding_window is not None
             and max_query_len >= envs.VLLM_WONDERFUL_FA4_SWA_PREFILL_MIN_Q
         ):
-            seq_lens_cpu = common_attn_metadata.seq_lens_cpu[:num_reqs]
-            total_k = int(seq_lens_cpu.sum())
+            window_left = sliding_window - 1
+            seq_lens_cpu = common_attn_metadata.seq_lens_cpu[:num_reqs].to(
+                torch.long
+            )
+            qsl_cpu = common_attn_metadata.query_start_loc_cpu[: num_reqs + 1]
+            q_lens_cpu = (qsl_cpu[1:] - qsl_cpu[:-1]).to(torch.long)
+            crop_start_cpu = (seq_lens_cpu - q_lens_cpu - window_left).clamp_(
+                min=0
+            )
+            cropped_cpu = seq_lens_cpu - crop_start_cpu
+            total_k = int(cropped_cpu.sum())
             if total_k > 0:
                 device = seq_lens.device
-                lens_dev = seq_lens[:num_reqs].to(torch.long)
+                cropped = cropped_cpu.to(device, non_blocking=True)
+                crop_start = crop_start_cpu.to(device, non_blocking=True)
                 cu_k = torch.zeros(
                     num_reqs + 1, device=device, dtype=torch.int32
                 )
-                cu_k[1:] = lens_dev.cumsum(0).to(torch.int32)
+                cu_k[1:] = cropped.cumsum(0).to(torch.int32)
                 seq_ids = torch.repeat_interleave(
                     torch.arange(num_reqs, device=device),
-                    lens_dev,
+                    cropped,
                     output_size=total_k,
                 )
                 within_pos = (
                     torch.arange(total_k, device=device)
                     - cu_k[seq_ids].to(torch.long)
+                    + crop_start[seq_ids]
                 )
                 attn_metadata.fa4_gather_seq_ids = seq_ids
                 attn_metadata.fa4_within_pos = within_pos
                 attn_metadata.fa4_cu_seqlens_k = cu_k
+                attn_metadata.fa4_seqused_k = cropped.to(torch.int32)
+                attn_metadata.fa4_max_seqlen_k = int(cropped_cpu.max())
 
         return attn_metadata
 
@@ -881,6 +904,10 @@ class TritonAttentionImpl(AttentionImpl):
             and key_cache.dtype == self.fp8_dtype
             and self._kv_quant_mode == KVQuantMode.FP8_PER_TENSOR
             and not self._is_per_token_head_quant
+            # Builder-precomputed cropped gather indices are REQUIRED — their
+            # absence (foreign metadata builder / non-SWA KV group) makes the
+            # batch ineligible; never take a slow per-call construction path.
+            and attn_metadata.fa4_cu_seqlens_k is not None
         ):
             from vllm.v1.attention.ops.fa4_swa_prefill import (
                 fa4_swa_prefill_attention,
@@ -901,9 +928,8 @@ class TritonAttentionImpl(AttentionImpl):
                 value_cache=value_cache,
                 out=output[:num_actual_tokens],
                 cu_seqlens_q=cu_seqlens_q,
-                seqused_k=seqused_k,
                 max_seqlen_q=max_seqlen_q,
-                max_seqlen_k=max_seqlen_k,
+                max_seqlen_k=attn_metadata.fa4_max_seqlen_k,
                 block_table=block_table,
                 q_scale=(
                     layer._q_scale_float
@@ -919,6 +945,7 @@ class TritonAttentionImpl(AttentionImpl):
                 gather_seq_ids=attn_metadata.fa4_gather_seq_ids,
                 within_pos=attn_metadata.fa4_within_pos,
                 cu_seqlens_k=attn_metadata.fa4_cu_seqlens_k,
+                seqused_k=attn_metadata.fa4_seqused_k,
             )
             return output
 
