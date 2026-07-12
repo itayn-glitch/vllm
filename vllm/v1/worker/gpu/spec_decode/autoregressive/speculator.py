@@ -18,6 +18,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
 )
 from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+from vllm.v1.worker.gpu.spec_decode.adaptive_k import get_adaptive_k_config
 from vllm.v1.worker.gpu.spec_decode.autoregressive.cudagraph_utils import (
     DecodeSpeculatorCudaGraphManager,
     PrefillSpeculatorCudaGraphManager,
@@ -30,6 +31,12 @@ logger = init_logger(__name__)
 class AutoRegressiveSpeculator(DraftModelSpeculator):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)
+
+        # Adaptive-K: runtime-variable LINEAR MTP draft depth selected per
+        # engine step from the per-engine running-seq count. Default OFF =>
+        # last_active_k stays == num_speculative_steps (static path).
+        self.adaptive_k = get_adaptive_k_config()
+        self.last_active_k = self.num_speculative_steps
 
         self.hidden_states = torch.zeros(
             self.max_num_tokens, self.hidden_size, dtype=self.dtype, device=device
@@ -153,6 +160,19 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
     ) -> torch.Tensor:
         num_tokens = input_batch.num_tokens_after_padding
         num_reqs = input_batch.num_reqs
+
+        # Adaptive-K: choose the runtime draft depth for THIS engine step from
+        # the current per-engine running-seq count (num_reqs). k_rt in
+        # [0, num_speculative_steps]. Disabled => k_rt == num_speculative_steps.
+        k_rt = self.adaptive_k.select_k(num_reqs, self.num_speculative_steps)
+        self.last_active_k = k_rt
+        if k_rt == 0:
+            # Dynamic speculation-off for this step: skip ALL draft forwards
+            # (genuine early exit). Return the full-width buffer; the verify
+            # width is set to 0 via num_draft_tokens_per_req, so its (stale)
+            # contents are never read.
+            return self.draft_tokens[:num_reqs]
+
         max_query_len = input_batch.num_scheduled_tokens.max()
         max_seq_len = input_batch.seq_lens_cpu_upper_bound[:num_reqs].max().item()
         self.draft_max_seq_len = min(
@@ -233,9 +253,13 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
                 mm_inputs=mm_inputs,
             )
 
-        if self.num_speculative_steps == 1:
-            # Early exit.
-            return self.draft_tokens[:num_reqs, :1]
+        if k_rt == 1:
+            # Only one draft token requested this step: skip the serial decode
+            # loop entirely (genuine early exit). Full-width return keeps the
+            # req_states.draft_tokens assignment valid; verify width = 1 via
+            # num_draft_tokens_per_req. For the static num_speculative_steps==1
+            # serve this is byte-identical to the original [:num_reqs, :1].
+            return self.draft_tokens[:num_reqs]
 
         # Prepare the inputs for the decode steps.
         prepare_decode_inputs(
@@ -260,12 +284,15 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
             need_eager=is_profile,
         )
 
-        # Generate the remaining num_speculative_steps - 1 draft tokens.
+        # Generate the remaining (k_rt - 1) draft tokens. When adaptive-K is
+        # disabled k_rt == num_speculative_steps, preserving the original
+        # num_speculative_steps - 1 decode steps.
         self._multi_step_decode(
             num_reqs,
             dummy_run and skip_attn_for_dummy_run,
             decode_batch_desc,
             num_tokens_across_dp,
+            active_k=k_rt,
         )
 
         return self.draft_tokens[:num_reqs]
@@ -374,14 +401,19 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         skip_attn: bool,
         batch_desc: BatchExecutionDescriptor,
         num_tokens_across_dp: torch.Tensor | None,
+        active_k: int | None = None,
     ) -> None:
+        # active_k = runtime draft depth (adaptive-K). Defaults to the static
+        # num_speculative_steps so callers that don't pass it are unchanged.
+        if active_k is None:
+            active_k = self.num_speculative_steps
         positions = self.input_buffers.positions[:num_reqs]
         query_start_loc = self.input_buffers.query_start_loc[: num_reqs + 1]
         idx_mapping = self.idx_mapping[:num_reqs]
 
         attn_metadata = None
         slot_mappings_by_layer = None
-        for step in range(1, self.num_speculative_steps):
+        for step in range(1, active_k):
             # Rebuild every step when positions advance, or just once
             # on the first step when positions are constant (Gemma4 MTP).
             if not skip_attn and (self.advance_draft_positions or step == 1):

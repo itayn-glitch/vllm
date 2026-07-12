@@ -1219,10 +1219,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             skip_delayed=int(pending.skip_spec_delay.sum()),
         )
         self.req_states.draft_tokens[pending.input_batch.idx_mapping] = draft_tokens
+        # Adaptive-K: the drafter may have run a runtime depth k_rt <=
+        # num_speculative_steps this step. draft_tokens is still returned at
+        # full width (num_speculative_steps) so the assignment above is valid;
+        # the verify width is set to k_rt per request here. When adaptive-K is
+        # off, last_active_k == draft_tokens.shape[1] and (absent spec-delay)
+        # num_draft_tokens_per_req stays None => original behavior.
+        active_k = getattr(self.speculator, "last_active_k", draft_tokens.shape[1])
         num_draft_tokens_per_req = None
-        if pending.skip_spec_delay.any():
+        if pending.skip_spec_delay.any() or active_k != draft_tokens.shape[1]:
             num_draft_tokens_per_req = [
-                0 if delayed else draft_tokens.shape[1]
+                0 if delayed else active_k
                 for delayed in pending.skip_spec_delay.tolist()
             ]
         self.draft_tokens_handler.set_draft_tokens(
@@ -1725,9 +1732,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 skip_delayed=int(skip_spec_delay.sum()),
             )
             self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
-            if skip_spec_delay.any():
+            # Adaptive-K (sync-scheduling path mirror of _run_pending_spec_proposal).
+            active_k = getattr(
+                self.speculator, "last_active_k", draft_tokens.shape[1]
+            )
+            if skip_spec_delay.any() or active_k != draft_tokens.shape[1]:
                 num_draft_tokens_per_req = [
-                    0 if delayed else draft_tokens.shape[1]
+                    0 if delayed else active_k
                     for delayed in skip_spec_delay.tolist()
                 ]
         elif all_delayed:
