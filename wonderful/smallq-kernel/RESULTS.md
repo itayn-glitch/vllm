@@ -102,9 +102,78 @@ Triton tops out at 2.8x; the 5x op-level gate needs ~1.8x more.
   occupancy model from candidate (a) transfer directly; only pass1's inner attention needs the wgmma
   rewrite. Keep this Triton kernel as the correctness reference + fallback.
 
+## M2 — FA4 (CuTeDSL SM90) direct-paged split-KV route ✅ OP-GATE (2026-07-13)
+**Discovery that killed the gather design: the fa4hybrid tree's `_flash_attn_fwd` already supports
+head_dim 512 on SM90, fp8 Q/K/V with (b,HK) descales, page-16 paged KV via `paged_kv_non_tma`
+(cp.async-class — house microbench said that beats TMA at page-16 anyway), `num_splits` with a REAL
+fp32-partials LSE combine (`flash_fwd_combine`), and an occupancy auto-heuristic (`num_splits=0`).**
+So the candidate is a DIRECT paged call — no gather, no scratch, ~40 lines of integration.
+
+Contract chosen (of 3 probed): **B1 = q fp8 passthrough + fp8 paged KV + q/k/v_descale** (Arm-B
+production-arithmetic class). Probed alternatives: A1 all-bf16 (kernel 269µs but pays a 120-200µs
+gather/dequant in prod → net ~2.9x, dominated); B2 fp8-QK + paged bf16 V (unsupported copy path).
+
+Prod-faithful A/B (same fp8 query into both; incumbent dequantizes as the M7 route does; oracle =
+fp32 attention on the dequantized q; **L2-defeated: 8 rotating cases = 312MB working set**):
+
+| shape | incumbent split-1 | FA4 best | speedup | vs ladder |
+|---|---|---|---|---|
+| **q55 / 9600 / b1 (money)** | 1167µs | **267µs (sp auto)** | **4.37x** | > 3.5-4x material band |
+| q32 / 9600 / b1 | 1169µs | **213µs (sp8/auto)** | **5.49x** | ≥ 5x target |
+
+Full grid (L2-resident, 23 shapes, `m2_gate.json`): monotone in ctx (q32/c24576 = 9.5x,
+q55/c24576 = 6.3x); **no regression anywhere in q∈[32,256)** — worst cell 1.79x (q256/c4096),
+b4/b8 ≈ 2x. Auto-splits ≈ best at every shape → integration uses `num_splits=0`, no tuning table.
+- Numerics: err 3-8e-3 vs fp32 oracle (fp8-QK-dot class, matches the FA4 Arm-B SWA verdict
+  "numerical peer of prod Triton") vs incumbent bf16-dequant-dot 1e-4. 0 NaN/Inf on all 23 shapes ×
+  5 split settings. **Quality arbiter = teacher-referenced matrix (M5)** — op parity cannot
+  discriminate (house lesson from the FA4 adjudication); risk noted: M7-audit showed bf16-dequant
+  tracks the teacher better, gate is ≥ incumbent 0.8704.
+- Step economics at the measured point: 11 fires × (1113−267)µs ≈ **9.3ms/mixed-step recovered**
+  (≥8ms integration gate is plausible); projected ~17-22ms warm TTFS p50 @c20.
+
+## M3 — integration (branch 64a9e5de1) — mixed-ragged op tests + serve smoke
+**Mixed-ragged prod launch shape covered (gap in the M2 grid):** in prod the gate captures the WHOLE
+mixed varlen launch (MTP-verify q=5 rows co-batched with the q≈55 suffix; max_seqlen_q=55). Measured
+(gpu5, exact contract, m3_mixed.py):
+| launch shape | incumbent split-1 | FA4 sp0(auto) | FA4 sp4 | FA4 best |
+|---|---|---|---|---|
+| **9×q5 + 1×q55, 9.6k (THE c10 step)** | 1166µs | 616 (1.89x) | **430 (2.71x)** | sp4 |
+| ragged 10-seq (ctx 4.3-24.5k) | 2892µs | 1382 (2.09x) | 628 (4.61x) | sp8/12 570 (5.07x) |
+| 8×q5 + q55 + q120 (2 prefills) | 1258µs | **624 (2.01x)** | 706 (1.78x) | sp0 |
+- Correctness clean on all mixed shapes (5.6-7.0e-3 fp8-QK class, 0 NaN) — ragged varlen paged works.
+- **FA4's own split heuristic under-splits the co-batched launch** → shipped split policy:
+  `num_splits = 4 if total_q ≤ 128 else 0` — picks best/near-best on every measured shape
+  (single q55 4.37x, c10 mixed 2.71x, ragged 4.61x, 2-prefill 2.01x, q≥160 auto).
+- Revised c10 step economics with the TRUE launch shape: (1166−430)µs × 11 fires ≈ **8.1ms/mixed-step**
+  (right at the ≥8ms gate; single-prefill-seq steps save more, 2-prefill steps less).
+
+### M3 serve smoke ✅ PASS (v5.3.1 image + additive patch + /opt/fa4 bind-mount, single engine gpu4)
+| check | ON arm (SMALLQ_GLOBAL=1) | OFF arm (=0) |
+|---|---|---|
+| boot (prewarm-gated) | 200 in 321s | 200 in 312s |
+| SMALLQ fires | 100+ @ `max_seqlen_q=41 max_seqlen_k=11049` (exactly the warm-suffix bucket) | **0** (gate-off clean) |
+| c1 warm TTFS p50 (c20probe) | **90.1ms** | 102.0ms → **−11.9ms (−11.7%)** |
+| temp-0 sample | correct primes | **byte-IDENTICAL to ON arm** |
+| errors | none | none |
+- Image files patched ADDITIVELY (m3_patch.py extracts /opt/build/gemma-vllm files from the image —
+  editable install, that tree is live — inserts the exact branch block anchored on the M7 comment;
+  split-1/FLASHHIST/v531 content untouched, asserts fail if already-patched/anchor missing).
+- CuTeDSL JIT: compile absorbed on first fires post-health (cache bind-mounted + persisted for M4).
+- New `vllm/v1/attention/ops/smallq_global_prefill.py` (FA4 paged call, page-table slice to
+  ceil(max_k/page), out.copy_ epilogue). Additive dispatch branch in `triton_attn.py` BEFORE the M7
+  flash-global block: gates on env SMALLQ_GLOBAL + q∈[MIN_Q=32, MAX_Q=256) + fp8 query + head-512 +
+  global window + causal + FP8_PER_TENSOR; **fail-closed extras: bf16 query / softcap / sinks /
+  output_scale / per-token quant all fall through to the untouched M7 route**. q≥256 & q<32 stay
+  on M7 / 3D-split-KV verify exactly as before. Envs default OFF.
+- ⚠️ A/B protocol note: branch base is act2m7; the v5.3.1 BASELINE image has split-1 + FLASHHIST
+  baked in ITS triton_attn.py — for on-box serve the image's own file is patched ADDITIVELY
+  (never overwritten) + /opt/fa4 bind-mounted + CuTeDSL cache env, exactly the fa4-integ pattern.
+
 ### Ops
 - gpu4+gpu5 claimed owner=smallq (atomic mkdir locks, OWNER stamped). Box lane dir
   /opt/dlami/nvme/smallq/ (nvme ephemeral; S3 is the record). Harness = m7bench.py exact prod
   contract (from results/m7-head512-exp/raw/). No shared-tree edits; no pushes.
 - Artifacts: results/smallq-kernel/M0/{...}; M1/{smallq_triton.py,m1_test.py,m1_sweep.py,
-  m1_test.json,RESULTS.md}. Branch opt/smallq-flash-global (base act2m7-promoted d0efef9).
+  m1_test.json,RESULTS.md}; M2/{m2_probe.py,m2_probe2.py,m2_gate.py,m2_l2check.py,m2_gate.json,
+  m2_probe2.json}. Branch opt/smallq-flash-global (base act2m7-promoted d0efef9).
