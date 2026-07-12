@@ -167,6 +167,13 @@ class Request:
         # True if this request is scheduled as a non-final prefill chunk.
         self.is_prefill_chunk = False
 
+        # Prefill-coalescing eligibility, decided ONCE at first scheduling
+        # attempt from the ORIGINAL uncached prefill size (None = undecided).
+        # Persisted so a large (cold) prefill can never become "small" as its
+        # remaining-token count shrinks across chunks (its tail chunk must not
+        # be deferred). See Scheduler._is_coalesceable_prefill.
+        self.coalesceable_prefill: bool | None = None
+
         # The number of NaNs in logits. A value greater than 0
         # indicates that the output is corrupted
         self.num_nans_in_logits = 0

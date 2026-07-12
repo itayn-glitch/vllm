@@ -530,5 +530,39 @@ class TestWarmOneValidation(RouterTestBase):
         self.assertFalse(router.prewarm.ready)
 
 
+class TestUvloopDefault(unittest.TestCase):
+    """uvloop was A/B'd and REJECTED (results/c20-levers/): it must be opt-in."""
+
+    def _load_router(self, env_value):
+        """Import a fresh copy of local_router with VLLM_ROUTER_UVLOOP set/unset."""
+        old = os.environ.pop("VLLM_ROUTER_UVLOOP", None)
+        if env_value is not None:
+            os.environ["VLLM_ROUTER_UVLOOP"] = env_value
+        try:
+            spec = importlib.util.spec_from_file_location(
+                "local_router_uvloop_test", os.path.join(_HERE, "local_router.py"))
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+        finally:
+            os.environ.pop("VLLM_ROUTER_UVLOOP", None)
+            if old is not None:
+                os.environ["VLLM_ROUTER_UVLOOP"] = old
+
+    def test_default_is_off(self):
+        mod = self._load_router(None)
+        self.assertFalse(mod.USE_UVLOOP)
+        self.assertEqual(mod._install_uvloop(), "asyncio (disabled)")
+
+    def test_explicit_opt_in(self):
+        mod = self._load_router("1")
+        self.assertTrue(mod.USE_UVLOOP)
+
+    def test_explicit_off_values(self):
+        for v in ("0", "false", "no", ""):
+            mod = self._load_router(v)
+            self.assertFalse(mod.USE_UVLOOP, f"USE_UVLOOP should be False for {v!r}")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -603,11 +603,16 @@ class EngineCore:
                     # or there are no more requests to schedule.
                     return None, model_executed
 
-        elif not batch_queue:
-            # Queue is empty. We should not reach here since this method should
-            # only be called when the scheduler contains requests or the queue
-            # is non-empty.
-            return None, False
+        else:
+            # Mirror step(): reset the coalescing counter when the scheduler is
+            # idle so a lone prefill arriving after an idle gap is admitted on
+            # the very next (counter==0) step, in this mode too.
+            self._prefill_step_counter = 0
+            if not batch_queue:
+                # Queue is empty. We should not reach here since this method
+                # should only be called when the scheduler contains requests or
+                # the queue is non-empty.
+                return None, False
 
         # Block until the next result is available.
         future, scheduler_output, exec_model_fut = batch_queue.pop()

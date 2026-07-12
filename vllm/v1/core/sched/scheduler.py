@@ -385,14 +385,27 @@ class Scheduler(SchedulerInterface):
                 num_new_tokens = num_new_tokens // block_size * block_size
         return num_new_tokens
 
-    def _is_coalesceable_prefill(self, num_uncomputed_tokens: int) -> bool:
-        """Whether a prefill with this many uncomputed tokens may be coalesced
-        (deferred to a cadence-aligned step). ``prefill_coalesce_max_tokens<=0``
-        means no size limit (defer every prefill — legacy behavior); a positive
-        value restricts coalescing to small warm suffix prefills so large cold
-        prefills are admitted immediately and their TTFT is never delayed."""
-        cap = self.scheduler_config.prefill_coalesce_max_tokens
-        return cap <= 0 or num_uncomputed_tokens <= cap
+    def _is_coalesceable_prefill(
+        self, request: Request, num_uncomputed_tokens: int | None = None
+    ) -> bool:
+        """Whether this prefill may be coalesced (deferred to a cadence-aligned
+        step). ``prefill_coalesce_max_tokens<=0`` means no size limit (defer
+        every prefill — legacy behavior); a positive value restricts coalescing
+        to small warm suffix prefills so large cold prefills are admitted
+        immediately and their TTFT is never delayed.
+
+        The decision is made ONCE, at the request's first scheduling attempt in
+        the waiting queue (``num_uncomputed_tokens`` = the ORIGINAL uncached
+        prefill size, prefix-cache hits excluded), and persisted on the request.
+        In-flight chunk checks pass ``num_uncomputed_tokens=None`` and reuse the
+        persisted decision — a large cold prefill must never become
+        "coalesceable" when only its final <=cap tokens remain (its tail chunk
+        must not be deferred). Undecided in-flight requests (admitted before
+        coalescing was relevant) are conservatively NOT coalesceable."""
+        if request.coalesceable_prefill is None and num_uncomputed_tokens is not None:
+            cap = self.scheduler_config.prefill_coalesce_max_tokens
+            request.coalesceable_prefill = cap <= 0 or num_uncomputed_tokens <= cap
+        return bool(request.coalesceable_prefill)
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
@@ -468,13 +481,12 @@ class Scheduler(SchedulerInterface):
             if (
                 defer_prefills
                 and request.is_prefill_chunk
-                and self._is_coalesceable_prefill(
-                    request.num_tokens - request.num_computed_tokens
-                )
+                and self._is_coalesceable_prefill(request)
             ):
                 # Prefill coalescing: defer this in-progress prefill chunk to a
                 # cadence-aligned step; decodes still run to fill this step.
-                # Large (cold) prefills are exempt so their TTFT is not delayed.
+                # Uses the ADMISSION-TIME eligibility decision — a large (cold)
+                # prefill is exempt for its whole lifetime, tail chunk included.
                 req_index += 1
                 continue
 
@@ -807,12 +819,15 @@ class Scheduler(SchedulerInterface):
                     defer_prefills
                     and num_computed_tokens < request.num_tokens - 1
                     and self._is_coalesceable_prefill(
-                        request.num_tokens - num_computed_tokens
+                        request, request.num_tokens - num_computed_tokens
                     )
                 ):
                     # Prefill coalescing: defer this step's local prefill compute
-                    # to a cadence-aligned step. Large (cold) prefills fall
-                    # through and are admitted immediately (TTFT not delayed).
+                    # to a cadence-aligned step. The eligibility decision is made
+                    # HERE (first scheduling attempt: num_computed_tokens counts
+                    # prefix-cache hits, so this is the original uncached suffix
+                    # size) and persisted. Large (cold) prefills fall through and
+                    # are admitted immediately (TTFT not delayed).
                     break
                 else:
                     # Number of tokens to be scheduled.

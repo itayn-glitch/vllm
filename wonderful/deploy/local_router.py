@@ -84,11 +84,12 @@ CHAT_PATHS = ("/v1/chat/completions",)   # paths whose body carries a `messages`
 MAX_SESSIONS = 100_000          # in-memory map cap (evict oldest)
 OVERRIDE_SLACK = 4              # override if inflight[h] > 2*min_inflight + OVERRIDE_SLACK
 SUFFIX_AWARE = os.getenv("VLLM_ROUTER_SUFFIX_AWARE", "1").strip() not in ("0", "false", "no", "")
-# Host-overhead trim: run the router's event loop on uvloop (default ON). The
-# in-container router hop fans out N concurrent SSE streams on a single event
-# loop; uvloop cuts per-callback scheduling overhead vs stock asyncio, shrinking
-# the client-vs-server TTFT gap under concurrency. Reversible via env.
-USE_UVLOOP = os.getenv("VLLM_ROUTER_UVLOOP", "1").strip().lower() not in ("0", "false", "no", "")
+# Experimental host-overhead trim: run the router's event loop on uvloop.
+# Default OFF — A/B'd 2026-07-12 (results/c20-levers/): client−server TTFT gap
+# @c20 was 27.8ms stock vs 30.1ms uvloop = ZERO measured benefit, so reusers of
+# this branch must opt in explicitly (VLLM_ROUTER_UVLOOP=1) rather than
+# silently inheriting a rejected change.
+USE_UVLOOP = os.getenv("VLLM_ROUTER_UVLOOP", "0").strip().lower() in ("1", "true", "yes", "on")
 WARMUP_PROMPT_FILE = os.getenv("WARMUP_PROMPT_FILE", "").strip()   # optional shared-prefix prewarm
 PREWARM_TIMEOUT_S = float(os.getenv("PREWARM_TIMEOUT_S", "180"))   # cap on warmup requests (post-health)
 _TRUTHY = ("1", "true", "yes", "on")
