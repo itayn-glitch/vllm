@@ -95,6 +95,21 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
         # ``world_size * cpu_capacity_per_rank`` bytes on the SAME box, so the
         # box-wide pinned total must fit host RAM. cpu_bytes_to_use is
         # DP-unaware, so enforce it here (config-only, before any allocation).
+        # Widened collision / cross-tenant window (finding #4): DRAM retention
+        # extends cache lifetime from GPU-churn (seconds) to cross-session DRAM
+        # (minutes-hours), so a non-cryptographic block hash accumulates far
+        # more collision exposure than GPU-only caching. Recommend sha256
+        # (the default) and per-tenant cache_salt for cross-tenant isolation.
+        hash_algo = vllm_config.cache_config.prefix_caching_hash_algo
+        if hash_algo not in ("sha256", "sha256_cbor"):
+            logger.warning(
+                "SimpleCPUOffloadConnector active with prefix_caching_hash_algo="
+                "%r. Long-lived DRAM KV retention magnifies hash-collision "
+                "exposure; use --prefix-caching-hash-algo sha256 and set a "
+                "per-tenant cache_salt for cross-tenant isolation.",
+                hash_algo,
+            )
+
         allow_undersized = bool(extra_config.get("allow_undersized_pool", False))
         self._validate_host_ram(
             vllm_config,
