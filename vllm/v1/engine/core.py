@@ -223,6 +223,15 @@ class EngineCore:
         )
         self.async_scheduling = vllm_config.scheduler_config.async_scheduling
 
+        # Prefill coalescing (single-engine): a local per-engine step counter used
+        # to defer new prefills to cadence-aligned steps so most decode steps stay
+        # on the uniform-decode FULL CUDA graph. DP overrides this with a
+        # DP-rank-aligned counter (see DPEngineCoreProc._should_throttle_prefills).
+        self._prefill_step_counter = 0
+        self.prefill_schedule_interval = (
+            vllm_config.scheduler_config.prefill_schedule_interval
+        )
+
         self.aborts_queue = queue.Queue[list[str]]()
 
         self._idle_state_callbacks: list[Callable] = []
@@ -472,9 +481,18 @@ class EngineCore:
         self._iteration_index += 1
 
     def _should_throttle_prefills(self) -> bool:
-        """Whether to defer new prefills this step (DP prefill balancing).
-        Overridden by the DP engine core; never throttles otherwise."""
-        return False
+        """Whether to defer new prefills this step (prefill coalescing).
+
+        Single-engine deployments coalesce prefills onto every
+        `prefill_schedule_interval`-th local step so decode-heavy steps stay on
+        the uniform-decode FULL CUDA graph. The DP engine core overrides this
+        with a DP-rank-aligned counter. Size-gating (which prefills are actually
+        deferred) is applied in the scheduler via `prefill_coalesce_max_tokens`.
+        """
+        return (
+            self.prefill_schedule_interval > 1
+            and self._prefill_step_counter % self.prefill_schedule_interval != 0
+        )
 
     def step(self) -> tuple[dict[int, EngineCoreOutputs], bool]:
         """Schedule, execute, and make output.
@@ -486,8 +504,12 @@ class EngineCore:
         # Check for any requests remaining in the scheduler - unfinished,
         # or finished and not yet removed from the batch.
         if not self.scheduler.has_requests():
+            # Reset the coalescing counter so a lone prefill arriving after an
+            # idle gap is admitted on the very next (counter==0) step.
+            self._prefill_step_counter = 0
             return {}, False
         scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+        self._prefill_step_counter += 1
         future = self.model_executor.execute_model(scheduler_output, non_block=True)
         grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
         with (
@@ -545,6 +567,7 @@ class EngineCore:
         deferred_scheduler_output = None
         if self.scheduler.has_requests():
             scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+            self._prefill_step_counter += 1
             with self.log_error_detail(scheduler_output):
                 exec_future = self.model_executor.execute_model(
                     scheduler_output, non_block=True

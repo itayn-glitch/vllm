@@ -151,9 +151,21 @@ class SchedulerConfig:
     (the default) disables the watermark."""
 
     prefill_schedule_interval: int = Field(default=1, ge=1)
-    """For data-parallel deployments, only admit new prefill requests
-    once every N engine steps, aligned across DP ranks, to better balance
-    per-step forward-pass times."""
+    """Only admit new prefill requests once every N engine steps to better
+    balance per-step forward-pass times. For data-parallel deployments the
+    cadence is aligned across DP ranks; for single-engine deployments a local
+    per-engine step counter is used. Coalescing tiny warm suffix prefills into
+    bursts keeps most decode steps on the uniform-decode FULL CUDA graph
+    instead of dropping to PIECEWISE when a prefill co-mingles. Combine with
+    `prefill_coalesce_max_tokens` to restrict coalescing to small prefills."""
+
+    prefill_coalesce_max_tokens: int = Field(default=0, ge=0)
+    """When `prefill_schedule_interval > 1`, only coalesce (defer to a
+    cadence-aligned step) prefills whose number of uncomputed tokens is <= this
+    value. 0 (the default) means no size limit — every prefill is deferred
+    (legacy behavior). Set to a small value (e.g. 256) to coalesce only tiny
+    warm suffix prefills while admitting large cold prefills immediately, so
+    cold TTFT is never delayed by the coalescing window."""
 
     async_scheduling: bool | None = None
     """If set to False, disable async scheduling. Async scheduling helps to

@@ -385,6 +385,15 @@ class Scheduler(SchedulerInterface):
                 num_new_tokens = num_new_tokens // block_size * block_size
         return num_new_tokens
 
+    def _is_coalesceable_prefill(self, num_uncomputed_tokens: int) -> bool:
+        """Whether a prefill with this many uncomputed tokens may be coalesced
+        (deferred to a cadence-aligned step). ``prefill_coalesce_max_tokens<=0``
+        means no size limit (defer every prefill — legacy behavior); a positive
+        value restricts coalescing to small warm suffix prefills so large cold
+        prefills are admitted immediately and their TTFT is never delayed."""
+        cap = self.scheduler_config.prefill_coalesce_max_tokens
+        return cap <= 0 or num_uncomputed_tokens <= cap
+
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
         # NOTE(woosuk) on the scheduling algorithm:
@@ -456,9 +465,16 @@ class Scheduler(SchedulerInterface):
                 req_index += 1
                 continue
 
-            if defer_prefills and request.is_prefill_chunk:
-                # DP prefill balancing: defer this in-progress prefill chunk to a
+            if (
+                defer_prefills
+                and request.is_prefill_chunk
+                and self._is_coalesceable_prefill(
+                    request.num_tokens - request.num_computed_tokens
+                )
+            ):
+                # Prefill coalescing: defer this in-progress prefill chunk to a
                 # cadence-aligned step; decodes still run to fill this step.
+                # Large (cold) prefills are exempt so their TTFT is not delayed.
                 req_index += 1
                 continue
 
@@ -787,9 +803,16 @@ class Scheduler(SchedulerInterface):
                     # KVTransfer: loading remote KV, do not allocate for new work.
                     assert num_external_computed_tokens > 0
                     num_new_tokens = 0
-                elif defer_prefills and num_computed_tokens < request.num_tokens - 1:
-                    # DP prefill balancing: defer this step's local prefill
-                    # compute to a cadence-aligned step.
+                elif (
+                    defer_prefills
+                    and num_computed_tokens < request.num_tokens - 1
+                    and self._is_coalesceable_prefill(
+                        request.num_tokens - num_computed_tokens
+                    )
+                ):
+                    # Prefill coalescing: defer this step's local prefill compute
+                    # to a cadence-aligned step. Large (cold) prefills fall
+                    # through and are admitted immediately (TTFT not delayed).
                     break
                 else:
                     # Number of tokens to be scheduled.
