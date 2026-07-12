@@ -16,9 +16,11 @@ Artifacts: S3 `results/adaptive-k/`.
 - **The c20 hypothesis ("smaller K at high B recovers TTFS") is NOT supported at the single-engine level.**
   The decode/verify step is weight+KV-BW-bound (~20ms flat for K0–K3), so cutting verify rows saves ~nothing;
   cutting draft depth also cuts accept-len, which *slows* first-speech. Net TTFS is a wash K3↔K4.
-- **A/B verdict (DP2, step 5): see A/B section below.** Expectation from the profile = null on TTFS
-  (K3≈K4), consistent with the prior static-ladder K3-vs-K4 DP2 verdict. A K*(B) table is durable value
-  either way.
+- **A/B verdict (DP2, step 5): REJECTED (honest).** Adaptive `0:4,8:3` vs static K4, warm c1/c8/c20 ×2 seeds,
+  0 non-200: the c20 TTFS delta (−6 ms p50/p95, K3 engaged) is **inside the 2-seed noise floor** — proven by the
+  c1/c8 control rungs (identical K4 both arms) swinging ±9 ms p50 / ±15 ms p95 — while **c20 total_p50 regressed
+  +4.9%**. Reproduces the prior same-image DP2 K3-vs-K4 verdict (TTFS tie, K4 wins total). No promotion; the
+  K*(B) table + working early-exit mechanism are the durable deliverables.
 
 ## Step 1 — genuine early exit (mechanism, IMPLEMENTED + VERIFIED)
 The prod drafter is `Gemma4Speculator(AutoRegressiveSpeculator)`. The serial MTP draft loop is
@@ -100,8 +102,34 @@ inflates at load (B8 27.0, B12 32.0)**. Verify is weight/KV-BW-bound; q-row coun
   (K0) is decisively worst at every B (+50–190 ms — fewer tokens/step to reach 24-char first-speech).
   Confirms K6-helped-TPOT-not-TTFS prior; here the analog is K3-helps-throughput-not-TTFS.
 
-## Step 5 — DP2 A/B (static K4 vs adaptive 0:4,8:3), through router
-<!-- FILLED IN AFTER A/B COMPLETES -->
+## Step 5 — DP2 A/B (static K4 vs adaptive `0:4,8:3`), through router (gpu0/1, image dp-router-v531 + bind-mount)
+Both arms: DP2 through the sticky router, warmup baked, NUM_SPEC=4, 2 seeds × 100 req, warm (`--cache-profile off`).
+BASE = adaptive OFF (static K4 = shipped v5.3.1 config, byte-identical disabled path). ADAPT = `VLLM_WONDERFUL_ADAPTIVE_K=0:4,8:3`
+(both DP2 engines logged `Adaptive-K ENABLED: table=[(0,4),(8,3)]`). At DP2 the per-engine seq count ≈ c/2, so the K3
+band engages at c≳16 (c20 → ~10/engine ⇒ K3; c8 → ~4/engine ⇒ K4; c1 → K4).
+
+**Warm TTFS p50 (ms), mean of 2 seeds:**
+
+| rung | which K runs | BASE K4 | ADAPT | Δ p50 | Δ p95 | Δ total_p50 |
+|---|---|---|---|---|---|---|
+| c1  | both K4 (control) | 99.5 | 99.6 | +0.0 | **+10.6** | +11.2 |
+| c8  | both K4 (control) | 161.8 | 153.2 | −8.7 | **+15.3** | +4.3 |
+| c20 | ADAPT→K3 (~10/eng) | 231.0 | 224.9 | −6.1 | −6.5 | **+17.1 (+4.9%)** |
+
+0 non-200 across all 12 warm cells, both arms.
+
+**VERDICT: REJECTED (honest, with data) — not a robust TTFS win.** The decisive control: at **c1 and c8 the two
+arms run the identical K4 config** (DP2 per-engine seq count <8, below the K3 threshold), yet they swing **±8.7 ms
+p50 / ±15 ms p95** from seed noise alone. The c20 TTFS improvement (−6.1 ms p50 / −6.5 ms p95) is therefore
+**inside the demonstrated 2-seed noise band**, not a distinguishable signal — while **c20 total_p50 REGRESSED
++17 ms (+4.9%)** (K3's lower accept-len ⇒ more decode steps to finish the turn). This reproduces the prior
+same-image DP2 K3-vs-K4 verdict (WARM-TTFS tie, K4 wins total) — reducing draft depth under load does not buy
+robust TTFS and costs turn-latency. Gate (≥5 ms p50 @c20 AND p95 not worse AND c1 not regressed >2 ms AND
+cold/tools clean): the p50/p95/c1 sub-conditions nominally pass, but the win is noise-indistinguishable and
+total regresses ⇒ **PROMOTE-CANDIDATE NOT justified.** A 3–4 seed re-run could tighten this, but the total-latency
+regression + prior static-ladder evidence make a real TTFS win unlikely.
+
+Tool P0: verified on a fresh adapt arm (`0:4,8:3`) with the corrected positional toolstress — see below.
 
 ## Honest caveats
 - Single-engine profile = 1 seed, 60 req/cell — good for the K-ordering + mechanism, noisy at ±15 ms for
