@@ -1,0 +1,145 @@
+# Gemma TTFS serving — observability operations
+
+Scope: the **dp-router** (`wonderful/deploy/local_router.py`) + the **voice-agent
+client** instrumentation (`dd_instrumentation.py`). vLLM-side metrics (KV/DRAM
+offload, engine internals) are owned separately and are exposed *through* the
+router's aggregated `/metrics` with a `backend` label — this doc does not
+redefine them.
+
+## 1. Scraping the router
+
+The router (listening on Together's `:8000`) exposes three ops endpoints:
+
+| Endpoint        | Auth | What it is |
+|-----------------|------|------------|
+| `/health`       | none | 200 only when every backend is healthy AND the prewarm gate is ready; else 503. Used by Together's LB. |
+| `/router/stats` | none | JSON: per-backend inflight, assigned-session counts, stickiness counters, errors, prewarm snapshot. Human/debug view. |
+| `/metrics`      | none | **Aggregated Prometheus.** Router-native counters + every DP backend's own `/metrics`, each sample relabeled with `backend="<idx>"`. |
+
+Scrape `/metrics` with the Datadog Agent's OpenMetrics (Prometheus) check.
+Recommended check config (namespace `gemma_router`):
+
+```yaml
+# datadog agent conf.d/openmetrics.d/conf.yaml
+instances:
+  - openmetrics_endpoint: http://<router-host>:8000/metrics
+    namespace: gemma_router
+    metrics:
+      - "router_*"          # router-native
+      - "vllm:*"            # backend passthrough (already carries backend="i")
+    # backend label is preserved as a Datadog tag automatically
+```
+
+Datadog name mapping (OpenMetrics v2): `router_requests_total` ->
+`gemma_router.requests.count`, `router_errors_total` -> `gemma_router.errors.count`,
+`router_prewarm_failures_total` -> `gemma_router.prewarm_failures.count`, gauges
+keep their name (`router_inflight` -> `gemma_router.inflight`). The monitor JSONs
+in `alerts/` assume this mapping — adjust if your check uses a different
+namespace.
+
+### Aggregation semantics (important)
+
+`/metrics` **relabels, it does not merge**. Each backend's samples are re-emitted
+verbatim with a `backend="<idx>"` label added as the first label; histogram
+buckets, `_sum`, `_count` are kept per-backend and are **never summed** across
+replicas (summing histograms across replicas is incorrect and would corrupt
+percentiles). HELP/TYPE lines are emitted once per family. To get a fleet view,
+aggregate in Datadog/PromQL across the `backend` tag with the correct function
+(e.g. `sum by (le)` on `_bucket` for a fleet histogram), not at scrape time.
+
+If a backend's `/metrics` scrape fails, its samples are omitted and
+`router_backend_up{backend="i"} 0` is emitted so you can alert on partial
+scrape loss.
+
+## 2. Metric reference
+
+### Router-native (on `/metrics`)
+
+| Metric | Type | Meaning |
+|--------|------|---------|
+| `router_up` | gauge | Router process serving (always 1). |
+| `router_gpu_count` | gauge | Number of DP backends. |
+| `router_requests_total{backend}` | counter | Requests proxied to each backend. |
+| `router_inflight{backend}` | gauge | In-flight proxied requests per backend. |
+| `router_errors_total{kind,code}` | counter | `kind=upstream` (backend returned >=400, `code`=status) or `kind=proxy` (router could not reach backend, `code=502`). Placeholder `kind=none,code=0` = 0 when no errors yet. |
+| `router_sticky_hits_total` | counter | Sticky sessions kept on their backend (conversation suffix extends). |
+| `router_suffix_miss_moves_total` | counter | Sticky sessions **moved** on a suffix/affinity miss (reset/rewrite -> zero locality). |
+| `router_new_sessions_total` | counter | Brand-new sessions bound to a backend. |
+| `router_overrides_total` | counter | Sessions **rebound** off their hashed backend by the overload guard. |
+| `router_tracked_sessions` | gauge | Sessions currently in the affinity map. |
+| `router_prewarm_ready` | gauge | 1 = gate grants readiness; 0 = /health held at 503. |
+| `router_prewarm_state{state}` | gauge | One-hot over `pending/running/done/skipped/failed/timeout`. |
+| `router_prewarm_failures_total` | counter | Terminal prewarm failed/timeout transitions since start. |
+| `router_backend_up{backend}` | gauge | 1 = backend `/metrics` scrape ok, 0 = failed. |
+
+Stickiness reading: **hits** = `sticky_hits`, **misses** = `suffix_miss_moves`,
+**rebinds** = `overrides`. A rising miss/rebind rate with a falling cache-hit %
+is the signature of affinity churn.
+
+### Client-side (Datadog dogstatsd, from `dd_instrumentation.py`)
+
+Emitted by the voice-agent client around each streaming completion. Tags:
+`service`, `env`, `model`.
+
+| Metric | Type | Meaning |
+|--------|------|---------|
+| `gemma.voice.ttft_ms` | distribution | Time to first streamed token. |
+| `gemma.voice.ttfs_ms` | distribution | Time to first **speakable** chunk: earliest of 24 chars accumulated OR a sentence/clause boundary (incl. Hebrew sof-pasuq `׃`) — matches the serving harness definition. |
+| `gemma.voice.tool_latency_ms` | distribution | Tool round-trip wall time (caller marks start/complete). |
+| `gemma.voice.total_latency_ms` | distribution | Wall time until the stream is exhausted. |
+| `gemma.voice.cache_hit_pct` | gauge | `cached_tokens / prompt_tokens * 100` from usage. |
+
+A ddtrace span `gemma.voice.completion` carries the same values as span metrics
++ `session_id`. Everything degrades to a **no-op** if ddtrace / the Datadog
+agent are absent (or `GEMMA_VOICE_DD_DISABLE=1`) — the math still runs so the
+caller can log it, but nothing is emitted and nothing raises.
+
+Client usage:
+
+```python
+from dd_instrumentation import VoiceAgentInstrumentor, instrument_stream
+
+instr = VoiceAgentInstrumentor(service="gemma-voice-agent", env="prod")
+with instr.trace_completion(session_id=sess, model=model) as rec:
+    stream = client.chat.completions.create(
+        ..., stream=True, stream_options={"include_usage": True})
+    for chunk in stream:
+        rec.observe_openai_chunk(chunk)
+        # ... forward delta to TTS ...
+    # rec.mark_tool_call_start() / rec.mark_tool_call_complete() around tools
+# span + gemma.voice.* metrics emitted here
+```
+
+## 3. Alerts (`alerts/*.monitor.json`)
+
+Datadog monitor JSON, importable via `POST /api/v1/monitor` or as a
+`datadog_monitor` Terraform resource (see below). Thresholds are justified from
+measured baselines: warm TTFS box-side p50 ~105ms (c1) / ~158ms (c8); EU
+client-inclusive p50 ~287ms (c1) / ~381ms (c8) (network +73-100ms); external
+smoke non-200 rate 0/20; prewarm gate requires >=90% cached prefix.
+
+| Monitor | Fires when | Warn / Crit | One-line runbook |
+|---------|-----------|-------------|------------------|
+| `prewarm_failure` | `gemma_router.prewarm_failures.count` >= 1 in 5m | crit 1 | Replica out of LB (503) or serving cold-prefix — check `router_prewarm_state`, warmup file, re-roll. |
+| `non_200_rate` | non-200 / requests over 5m | warn 1% / crit 5% | Break down `router_errors_total` by kind/code; upstream => backend errors, proxy => backend unreachable (`router_backend_up`). |
+| `cache_hit_decline` | `gemma.voice.cache_hit_pct` 10m avg low | warn <80% / crit <60% | Prefix recompute — check prewarm, affinity churn (miss/rebind counters), KV eviction. |
+| `ttfs_p95` | `p95:gemma.voice.ttfs_ms` 10m | warn 600ms / crit 900ms | Split TTFT vs TTFS; correlate cache-hit, prewarm_ready, saturation; re-roll a hot replica. |
+
+### Importing
+
+```bash
+# API import (per file):
+for f in alerts/*.monitor.json; do
+  curl -X POST "https://api.datadoghq.com/api/v1/monitor" \
+    -H "DD-API-KEY: $DD_API_KEY" -H "DD-APPLICATION-KEY: $DD_APP_KEY" \
+    -H "Content-Type: application/json" -d @"$f"
+done
+```
+
+Terraform (`datadog_monitor`): load each file with `jsondecode(file(...))` and
+map fields (`name`, `type`, `query`, `message`, `tags`, `priority`,
+`options.thresholds` -> `monitor_thresholds`). The JSON is intentionally the
+Datadog API shape so it round-trips through `terraform import datadog_monitor.x <id>`.
+
+> Notifier handles (`@slack-gemma-serving`, `@pagerduty-voice`) are placeholders —
+> point them at the real Gemma serving Slack channel / PagerDuty service before import.

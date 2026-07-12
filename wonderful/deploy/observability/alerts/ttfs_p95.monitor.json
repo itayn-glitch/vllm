@@ -1,0 +1,15 @@
+{
+  "name": "[gemma-ttfs] Voice TTFS p95 high (first-speakable latency regression)",
+  "type": "query alert",
+  "query": "avg(last_10m):p95:gemma.voice.ttfs_ms{*} > 900",
+  "message": "Client-side TTFS p95 (time to first SPEAKABLE chunk: earliest of 24 chars or a sentence/clause boundary — the latency the voice agent waits on before it can start talking) exceeded threshold over 10m.\n\n{{#is_warning}}WARNING: TTFS p95 > 600ms.{{/is_warning}}\n{{#is_alert}}CRITICAL: TTFS p95 > 900ms.{{/is_alert}}\n\nRunbook: split gemma.voice.ttfs_ms by model/env; check whether TTFT (gemma.voice.ttft_ms) also rose (prefill/backend-side) vs only TTFS (decode/first-speakable). Correlate with cache-hit % (prefix regression), router_prewarm_ready (a cold replica in the LB), router non-200 rate, and backend inflight/saturation. If concentrated on one replica, re-roll it.\n\nThreshold rationale (from measured baselines): warm TTFS box-side p50 ~105ms (c1) / ~158ms (c8); EU client-inclusive p50 ~287ms (c1) / ~381ms (c8), i.e. network adds ~+73-100ms. A healthy warm p95 from EU sits roughly <=2x the c8 p50 (~380ms) plus WAN jitter -> ~600ms is the top of the normal band (WARNING). 900ms is ~2.4x the c8 p50 and is user-perceptible mid-conversation; it signals cold-prefix leakage, prewarm miss, or backend saturation rather than ordinary WAN variance (CRITICAL).\n\n@slack-gemma-serving",
+  "tags": ["service:gemma-ttfs", "team:voice", "component:voice-agent-client", "signal:ttfs"],
+  "priority": 2,
+  "options": {
+    "thresholds": { "critical": 900, "warning": 600 },
+    "notify_no_data": false,
+    "renotify_interval": 30,
+    "include_tags": true,
+    "require_full_window": false
+  }
+}

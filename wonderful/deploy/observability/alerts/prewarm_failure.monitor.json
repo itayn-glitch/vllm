@@ -1,0 +1,16 @@
+{
+  "name": "[gemma-ttfs] Router prewarm FAILED (replica serving cold-prefix or held at 503)",
+  "type": "query alert",
+  "query": "sum(last_5m):sum:gemma_router.prewarm_failures.count{*} by {host,deployment}.as_count() >= 1",
+  "message": "A Gemma dp-router replica recorded a prewarm terminal failure/timeout in the last 5m.\n\nImpact: when PREWARM_REQUIRED (prod default), /health is held at 503 and the replica is pulled from the LB (capacity loss); if PREWARM_ALLOW_DEGRADED=1, the replica serves COLD-prefix requests -> multi-second TTFS on real voice calls. Either way this is user-visible.\n\nRunbook: check `router_prewarm_state`/`router_prewarm_ready` on the replica /metrics and the router logs `prewarm ... -> /health HELD AT 503` / `-> READY DEGRADED`. Verify /models/warmup-prompt.txt exists and the backends became healthy; re-roll the replica if the warmup file/prefix is missing.\n\nThreshold rationale: any (>=1) prewarm failure is abnormal in steady state and directly degrades TTFS or capacity -> page.\n\n@slack-gemma-serving @pagerduty-voice",
+  "tags": ["service:gemma-ttfs", "team:voice", "component:dp-router", "signal:prewarm"],
+  "priority": 1,
+  "options": {
+    "thresholds": { "critical": 1 },
+    "notify_no_data": false,
+    "renotify_interval": 30,
+    "include_tags": true,
+    "new_group_delay": 300,
+    "escalation_message": "Router prewarm STILL failing — replica remains out of LB or serving cold-prefix."
+  }
+}

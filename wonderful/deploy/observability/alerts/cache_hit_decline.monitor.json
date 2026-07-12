@@ -1,0 +1,16 @@
+{
+  "name": "[gemma-ttfs] Prefix cache-hit % declining (prewarm/routing regression)",
+  "type": "query alert",
+  "query": "avg(last_10m):avg:gemma.voice.cache_hit_pct{*} < 60",
+  "message": "Client-observed prefix cache-hit percentage (usage.prompt_tokens_details.cached_tokens / prompt_tokens) fell below threshold over 10m.\n\n{{#is_warning}}WARNING: cache-hit avg < 80%.{{/is_warning}}\n{{#is_alert}}CRITICAL: cache-hit avg < 60%.{{/is_alert}}\n\nWhy it matters: warm voice sessions should serve almost the entire shared system+tools prefix from cache. A decline means prompts are being recomputed -> higher TTFT/TTFS. Likely causes: prewarm regressed on a replica, session affinity churn (sticky sessions bouncing across backends -> check router_suffix_miss_moves_total / router_overrides_total), prefix-cache eviction under memory pressure (correlate with the vLLM DRAM-offload metrics), or a system-prompt/tools change that moved the shared prefix.\n\nThreshold rationale: the prewarm gate itself requires >=90% cached on the shared prefix before a replica joins the LB (PREWARM_MIN_CACHED_FRACTION=0.9). Steady-state warm traffic should sit high; sustained <80% is a real regression, <60% means caching is largely broken.\n\n@slack-gemma-serving",
+  "tags": ["service:gemma-ttfs", "team:voice", "component:voice-agent-client", "signal:cache"],
+  "priority": 3,
+  "options": {
+    "thresholds": { "critical": 60, "warning": 80 },
+    "notify_no_data": true,
+    "no_data_timeframe": 30,
+    "renotify_interval": 0,
+    "include_tags": true,
+    "require_full_window": false
+  }
+}

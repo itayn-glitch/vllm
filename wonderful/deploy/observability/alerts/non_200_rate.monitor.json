@@ -1,0 +1,16 @@
+{
+  "name": "[gemma-ttfs] Router non-200 rate elevated",
+  "type": "query alert",
+  "query": "sum(last_5m):( sum:gemma_router.errors.count{!code:0}.as_count() / sum:gemma_router.requests.count{*}.as_count() ) * 100 > 5",
+  "message": "The Gemma dp-router non-200 rate (upstream 4xx/5xx + router 502) over the last 5m exceeded threshold.\n\n{{#is_warning}}WARNING: error rate > 1% — above the measured-clean baseline (external smoke was 0/20 failures).{{/is_warning}}\n{{#is_alert}}CRITICAL: error rate > 5% — a meaningful fraction of voice turns are failing.{{/is_alert}}\n\nRunbook: break down `router_errors_total` by kind/code on /metrics. kind:upstream => a vLLM backend is returning errors (OOM/DRAM-offload, bad request, model unloaded — correlate with the vLLM offload metrics on that backend); kind:proxy (502) => the router could not reach a backend (backend down/restarting, check router_backend_up). Cross-check /router/stats inflight for a hot/stuck backend.\n\nThreshold rationale: baseline non-200 rate is ~0 (0/20 external smoke). 1% sustained is already abnormal for a user-facing voice path; 5% is a clear incident.\n\n@slack-gemma-serving @pagerduty-voice",
+  "tags": ["service:gemma-ttfs", "team:voice", "component:dp-router", "signal:errors"],
+  "priority": 2,
+  "options": {
+    "thresholds": { "critical": 5, "warning": 1 },
+    "notify_no_data": false,
+    "renotify_interval": 30,
+    "include_tags": true,
+    "require_full_window": false,
+    "new_group_delay": 60
+  }
+}
