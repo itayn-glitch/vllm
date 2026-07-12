@@ -888,12 +888,12 @@ class TritonAttentionImpl(AttentionImpl):
             if grouped_hit:
                 return output
 
-        # FA4 (CuTeDSL SM90) bf16 Arm-A for SWA-layer cold prefill (large q), gated
-        # (default off). Small-q decode/verify falls through to the promoted Triton
-        # two-regime kernel below. The kernel is bf16-only and its fast path is the
-        # contiguous/varlen bf16 layout, so the fp8 paged K/V window is dequant-
-        # gathered to bf16 and Q is dequantized to bf16 (mirrors flash-global's
-        # fp8-Q dequant). Runs eager — prefill is not CUDA-graph captured.
+        # FA4 (CuTeDSL SM90) Arm-B route for SWA-layer cold prefill (large q),
+        # gated (default off). Small-q decode/verify falls through to the
+        # promoted Triton two-regime kernel below. Keeps the production
+        # arithmetic contract (fp8 QK with folded scales; only V dequants to
+        # bf16) — see fa4_swa_prefill.py and .cache/fa4-correctness-audit.md.
+        # Runs eager — prefill is not CUDA-graph captured.
         if (
             envs.VLLM_WONDERFUL_FA4_SWA_PREFILL
             and self.attn_type == AttentionType.DECODER
@@ -908,6 +908,14 @@ class TritonAttentionImpl(AttentionImpl):
             # absence (foreign metadata builder / non-SWA KV group) makes the
             # batch ineligible; never take a slow per-call construction path.
             and attn_metadata.fa4_cu_seqlens_k is not None
+            # Fused fp8 OUTPUT quantization (output_scale) is part of the
+            # production Triton contract; FA4 does not implement it — fail
+            # closed rather than emit mis-scaled o_proj inputs.
+            and output_scale is None
+            # Arm-B route: fp8 Q is passed through to the fp8 QK WGMMA to keep
+            # the production arithmetic contract (audit: bf16-dequant QK
+            # drifted). A bf16 query has no scale — fail closed to Triton.
+            and query.dtype == self.fp8_dtype
         ):
             from vllm.v1.attention.ops.fa4_swa_prefill import (
                 fa4_swa_prefill_attention,
@@ -931,11 +939,7 @@ class TritonAttentionImpl(AttentionImpl):
                 max_seqlen_q=max_seqlen_q,
                 max_seqlen_k=attn_metadata.fa4_max_seqlen_k,
                 block_table=block_table,
-                q_scale=(
-                    layer._q_scale_float
-                    if _q.dtype == self.fp8_dtype
-                    else None
-                ),
+                q_scale=layer._q_scale_float,
                 k_scale=layer._k_scale_float,
                 v_scale=layer._v_scale_float,
                 softmax_scale=self.scale,

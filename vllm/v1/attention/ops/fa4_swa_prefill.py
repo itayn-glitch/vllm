@@ -1,27 +1,26 @@
 # SPDX-License-Identifier: Apache-2.0
-"""FA4 (CuTeDSL SM90) bf16 Arm-A kernel for the Gemma-4 SWA cold-prefill path.
+"""FA4 (CuTeDSL SM90) Arm-B route for the Gemma-4 SWA cold-prefill path.
 
-The FA4 Arm-A kernel is bf16-only and its fast path is the *contiguous / varlen
-bf16* layout (3.7-9.7x over the promoted Triton SWA kernel at head_dim=256,
-window=1024, GQA 32:16). Our KV cache is fp8_e4m3 with block_size=16; the
-kernel's paged-TMA path needs page_size=64 and bf16, so we cannot read the fp8
-paged cache directly. This module dequant-gathers the fp8 paged K/V into
-contiguous bf16 varlen scratch and routes to ``flash_attn_varlen_func``.
+ARCHITECTURE (post correctness-audit, .cache/fa4-correctness-audit.md): the
+original Arm-A route dequantized Q/K to bf16 and dotted in bf16 — more accurate
+than production in isolation, but a DIFFERENT arithmetic contract from the
+promoted fp8-QK Triton path; 50 SWA layers of that pairwise difference produced
+the teacher-forced drift. This route keeps the production contract:
 
-Perf-critical design (box-measured, results/fa4-integ):
-- **SWA-union crop**: only the tokens the window can see are gathered —
-  per sequence ``[max(0, seq_len - q_len - window_left), seq_len)`` — cutting
-  the gather ~6x at a 9.7k prompt. The cropped ranges are precomputed in
-  ``TritonAttentionMetadataBuilder.build`` (host-side seq lens, no device
-  syncs on the hot path).
-- **Fused gather+dequant**: one Triton kernel reads the block table and writes
-  bf16 K *and* V directly into reusable scratch (allocated once, grown on
-  demand) — no index_select / cast / mul transients per layer.
-- **No silent fallback**: the precomputed indices are required; the caller's
-  eligibility predicate must route to Triton when they are absent.
+- Q: native fp8, NO dequant (passthrough).
+- K: gathered as contiguous fp8, NO dequant.
+- QK: native fp8 WGMMA; ``q_scale * k_scale`` folded into softmax_scale
+  (the fa4-hybrid Arm-B design — zero in-kernel descale work).
+- V: gathered + dequantized to bf16 scratch (temporary, cropped — the
+  persistent hot-V ring was a decode need; this route is prefill-only).
+- PV: bf16 MN-major, transpose-free.
 
-Only the large-q SWA *prefill* is routed here (occupancy-bound win); small-q
-decode/verify stays on the promoted Triton two-regime kernel (latency-bound).
+The gather is CROPPED to the SWA union each query chunk can see (per seq
+``[max(0, seq_len - q_len - window_left), seq_len)``) with indices precomputed
+in ``TritonAttentionMetadataBuilder.build`` (no hot-path host syncs), and runs
+as ONE fused Triton kernel writing fp8 K + bf16 V into reusable scratch.
+No silent fallback: missing metadata or a non-fp8 query or a fused
+``output_scale`` makes the batch FA4-ineligible (routes to promoted Triton).
 Gated by ``VLLM_WONDERFUL_FA4_SWA_PREFILL`` (default off).
 """
 from __future__ import annotations
@@ -30,13 +29,10 @@ import torch
 import triton
 import triton.language as tl
 
-# Cached kernel handle (import is lazy: the standalone FA4 CuTeDSL build is only
-# present on serving images, not in CI).
 _fa4_varlen = None
 
-# Reusable bf16 K/V scratch, keyed by (device, num_kv_heads, head_dim); grown
-# on demand, never shrunk. Prefill is eager and single-stream per engine, so a
-# single scratch pair per geometry is safe to reuse across layers and steps.
+# Reusable scratch keyed by (device, num_kv_heads, head_dim):
+# (K fp8, V bf16). Grown on demand, never shrunk.
 _scratch: dict = {}
 
 
@@ -49,37 +45,40 @@ def _get_fa4_varlen():
 
 
 def _get_scratch(
-    total: int, num_kv_heads: int, head_dim: int, device: torch.device
+    total: int,
+    num_kv_heads: int,
+    head_dim: int,
+    device: torch.device,
+    fp8_dtype: torch.dtype,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     key = (device, num_kv_heads, head_dim)
     buf = _scratch.get(key)
     if buf is None or buf[0].shape[0] < total:
         cap = max(total, 4096)
-        cap = 1 << (cap - 1).bit_length()  # round up to pow2 to avoid regrowth
-        k = torch.empty(
+        cap = 1 << (cap - 1).bit_length()
+        k = torch.empty(cap, num_kv_heads, head_dim, device=device, dtype=fp8_dtype)
+        v = torch.empty(
             cap, num_kv_heads, head_dim, device=device, dtype=torch.bfloat16
         )
-        v = torch.empty_like(k)
         buf = (k, v)
         _scratch[key] = buf
     return buf[0][:total], buf[1][:total]
 
 
 @triton.jit
-def _gather_dequant_kv_kernel(
+def _gather_kv_kernel(
     k_cache_ptr,
     v_cache_ptr,
-    k_out_ptr,
-    v_out_ptr,
+    k_out_ptr,       # fp8 out: K passthrough, no dequant
+    v_out_ptr,       # bf16 out: V dequantized with v_scale
     seq_ids_ptr,
     within_pos_ptr,
     block_table_ptr,
-    k_scale,
     v_scale,
     bt_stride0,
     cache_block_stride,
-    BLOCK_SIZE: tl.constexpr,  # KV cache block size (tokens per block)
-    HD: tl.constexpr,          # num_kv_heads * head_dim (contiguous per slot)
+    BLOCK_SIZE: tl.constexpr,
+    HD: tl.constexpr,
     CHUNK: tl.constexpr,
 ):
     pid = tl.program_id(0)
@@ -92,8 +91,8 @@ def _gather_dequant_kv_kernel(
     dst = pid.to(tl.int64) * HD
     for c in tl.static_range(HD // CHUNK):
         offs = c * CHUNK + tl.arange(0, CHUNK)
-        kv = tl.load(k_cache_ptr + src + offs).to(tl.float32) * k_scale
-        tl.store(k_out_ptr + dst + offs, kv.to(tl.bfloat16))
+        kv = tl.load(k_cache_ptr + src + offs)
+        tl.store(k_out_ptr + dst + offs, kv)  # fp8 -> fp8 passthrough
         vv = tl.load(v_cache_ptr + src + offs).to(tl.float32) * v_scale
         tl.store(v_out_ptr + dst + offs, vv.to(tl.bfloat16))
 
@@ -108,7 +107,7 @@ def fa4_swa_prefill_attention(
     max_seqlen_q: int,
     max_seqlen_k: int,
     block_table: torch.Tensor,
-    q_scale: float | None,
+    q_scale: float,
     k_scale: float,
     v_scale: float,
     softmax_scale: float,
@@ -120,18 +119,13 @@ def fa4_swa_prefill_attention(
     cu_seqlens_k: torch.Tensor,
     seqused_k: torch.Tensor,
 ) -> None:
-    """Route a Gemma-4 SWA prefill batch through FA4 Arm-A (bf16).
+    """Route a Gemma-4 SWA prefill batch through the FA4 Arm-B path.
 
-    All gather indices are the SWA-union-cropped tensors precomputed in
-    ``TritonAttentionMetadataBuilder.build`` (required — the caller's gate must
-    exclude batches without them): ``gather_seq_ids``/``within_pos`` index the
-    fp8 paged cache per cropped token, ``cu_seqlens_k``/``seqused_k`` describe
-    the *cropped* K lengths. Causal masking in FA4 varlen is bottom-right
-    aligned, so cropping the window prefix (and chunked prefill generally)
-    keeps query/key alignment exact.
-
-    Writes the result in place into ``out``. Runs eager (prefill is not
-    CUDA-graph captured).
+    ``query`` MUST be fp8 (the caller's gate enforces it); it is passed to the
+    kernel untouched, with ``softmax_scale * q_scale * k_scale`` folded so the
+    fp8 QK WGMMA needs no in-kernel descale. K is gathered fp8, V is gathered +
+    dequantized to bf16 (``v_scale`` baked). Writes into ``out`` in place.
+    Runs eager (prefill is not CUDA-graph captured).
     """
     fa4_varlen = _get_fa4_varlen()
     device = query.device
@@ -139,25 +133,18 @@ def fa4_swa_prefill_attention(
     hd = num_kv_heads * head_dim
     total = gather_seq_ids.shape[0]
 
-    # Q -> bf16 (dequant if the query was fp8-quantized).
-    q = query
-    if q_scale is not None and q.dtype != torch.bfloat16:
-        q = q.to(torch.bfloat16).mul_(q_scale)
-    elif q.dtype != torch.bfloat16:
-        q = q.to(torch.bfloat16)
+    k_fp8, v_bf16 = _get_scratch(
+        total, num_kv_heads, head_dim, device, key_cache.dtype
+    )
 
-    k_bf16, v_bf16 = _get_scratch(total, num_kv_heads, head_dim, device)
-
-    # Fused gather + dequant of the cropped K/V union (one launch, K and V).
-    _gather_dequant_kv_kernel[(total,)](
+    _gather_kv_kernel[(total,)](
         key_cache,
         value_cache,
-        k_bf16,
+        k_fp8,
         v_bf16,
         gather_seq_ids,
         within_pos,
         block_table,
-        k_scale,
         v_scale,
         block_table.stride(0),
         key_cache.stride(0),
@@ -172,15 +159,15 @@ def fa4_swa_prefill_attention(
         learnable_sink = sinks.to(torch.bfloat16)
 
     o = fa4_varlen(
-        q,
-        k_bf16,
+        query,
+        k_fp8,
         v_bf16,
         cu_seqlens_q=cu_seqlens_q,
         cu_seqlens_k=cu_seqlens_k,
         max_seqlen_q=max_seqlen_q,
         max_seqlen_k=max_seqlen_k,
         seqused_k=seqused_k,
-        softmax_scale=softmax_scale,
+        softmax_scale=softmax_scale * q_scale * k_scale,
         causal=True,
         window_size=(window_left, 0),
         learnable_sink=learnable_sink,
