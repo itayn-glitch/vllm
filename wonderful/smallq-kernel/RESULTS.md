@@ -81,15 +81,26 @@ by occupancy. `smallq_triton.py` (committed to branch). Baseline = DEPLOYED spli
   not regress q up to 256 → per-row dispatch must keep q≥~96 (and b>1 full-machine) on the incumbent,
   OR fix the q-tiling redundancy.
 
-### Verdict — Triton candidate (a) reaches 2.8x, leaves >2x on the table vs the 5x gate
+### Verdict — Triton candidate (a) reaches 2.8x, leaves >2x on the table vs the 5x gate → escalate to (b)
 Per the lane brief's rule ("CUTLASS/CuTeDSL only if Triton leaves >2x on the table"), this is met:
-Triton tops out at 2.8x, the 5x op-level gate needs the remaining ~1.8x, and the decomposition
-localizes it to pass1's D=512 attention throughput — exactly what a warp-specialized wgmma (FA4-class
-CuTeDSL) kernel is built for. **Identified highest-value next lever BEFORE escalating: PackGQA.** The
-current grid is per-q-head (H=32), so the 8 q-heads of each GQA group each re-read the same kv-head's
-K/V = **8x redundant KV traffic**; the incumbent packs the group and reads KV once. Packing (grid over
-HK=4 kv-heads, M=GQA·q rows) should cut pass1's dominant KV-load traffic substantially and is the
-cheapest shot at the gate before committing to a CuTeDSL rewrite. → M1b next.
+Triton tops out at 2.8x; the 5x op-level gate needs ~1.8x more.
+- **PackGQA / KV-read-reduction REJECTED as a lever by measurement.** The current grid is per-q-head
+  (H=32) so the 8 q-heads of each GQA group each re-read their kv-head's K/V (8x redundant traffic).
+  BUT pass1 at 400µs is **4.3x off even the 8x-redundant-DRAM bound (93µs @ 3.35TB/s)** → pass1 is
+  compute/latency-bound, not load-bound. Cutting reads 8x cannot help while we're 4.3x off the
+  redundant-load floor. (Also, D=512 caps the accumulator at M≈64, so packing GQA would force ~7 q-tiles
+  for q55 → 7x q-tile redundancy replaces 8x head redundancy = net-neutral reads anyway.) Two probes,
+  one conclusion: the wall is per-CTA D=512 compute throughput, not memory.
+- **The remaining ~1.8x is a warp-specialized wgmma problem = candidate (b) CuTeDSL/FA4-class.** D=512
+  QK/PV MMA efficiency + producer/consumer pipelining (which Triton can't reach here: num_stages>1
+  doesn't fit in smem at D=512, so loads never overlap compute) is exactly what the FA4-SWA lane's
+  CuTeDSL infra provides. Heed the house lesson (M7 TMA reject): the producer-WG convert was M7's
+  critical path — the CuTeDSL microbench must reproduce the real warp topology.
+- **M2 direction:** adapt the FA4-SWA CuTeDSL kernel (results/fa4-integ, branch fix/fa4-swa-prefill)
+  to this global small-q head-512 split-KV shape, reuse this lane's m1_test.py harness (exact prod
+  contract + fp32 oracle) as the op-gate. The split-KV+LSE-combine scaffolding and the adaptive-splits
+  occupancy model from candidate (a) transfer directly; only pass1's inner attention needs the wgmma
+  rewrite. Keep this Triton kernel as the correctness reference + fallback.
 
 ### Ops
 - gpu4+gpu5 claimed owner=smallq (atomic mkdir locks, OWNER stamped). Box lane dir
