@@ -67,6 +67,11 @@ class RouterTestBase(unittest.TestCase):
         router.error_counts = {}
         router.stream_abort_counts = {}
         router.prewarm_failures = 0
+        # Deterministic auth/prod-mode state regardless of the host env (the
+        # shipped image bakes PREWARM_REQUIRED=1, which would otherwise make
+        # every make_app() call fail closed without a METRICS_TOKEN).
+        router.PREWARM_REQUIRED = False
+        router.METRICS_TOKEN = ""
         router.prewarm = router.PrewarmGate()
 
 
