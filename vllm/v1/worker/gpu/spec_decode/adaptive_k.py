@@ -65,6 +65,16 @@ class AdaptiveKConfig:
         self.table = _parse_table(spec) if spec else []
         self.hyst = int(os.getenv("VLLM_WONDERFUL_ADAPTIVE_K_HYST", "0"))
         self.hist = bool(int(os.getenv("VLLM_WONDERFUL_ADAPTIVE_K_HIST", "0")))
+        # Profiling-only override: if VLLM_WONDERFUL_ADAPTIVE_K_FORCE_FILE points
+        # to a file containing a single integer K, that K is forced for EVERY
+        # step (ignoring the table). Lets a single serve sweep K without the
+        # ~5min prewarm restart. Default unset => no effect on prod. Re-read on
+        # mtime change only (cheap).
+        self.force_file = os.getenv("VLLM_WONDERFUL_ADAPTIVE_K_FORCE_FILE", "").strip()
+        if self.force_file:
+            self.enabled = True
+        self._force_k: int | None = None
+        self._force_mtime: float = -1.0
         # Hysteresis / histogram runtime state.
         self._last_k: int | None = None
         self._hist_counts: dict[tuple[int, int], int] = {}
@@ -95,6 +105,19 @@ class AdaptiveKConfig:
         """
         if not self.enabled:
             return num_speculative_steps
+
+        # Profiling force-file override (see __init__).
+        if self.force_file:
+            try:
+                mt = os.path.getmtime(self.force_file)
+                if mt != self._force_mtime:
+                    with open(self.force_file) as fh:
+                        self._force_k = int(fh.read().strip())
+                    self._force_mtime = mt
+            except (OSError, ValueError):
+                pass
+            if self._force_k is not None:
+                return max(0, min(self._force_k, num_speculative_steps))
 
         target = self._raw_k(num_reqs, num_speculative_steps)
         target = max(0, min(target, num_speculative_steps))
