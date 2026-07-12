@@ -395,13 +395,15 @@ class Scheduler(SchedulerInterface):
         immediately and their TTFT is never delayed.
 
         The decision is made ONCE, at the request's first scheduling attempt in
-        the waiting queue (``num_uncomputed_tokens`` = the ORIGINAL uncached
-        prefill size, prefix-cache hits excluded), and persisted on the request.
-        In-flight chunk checks pass ``num_uncomputed_tokens=None`` and reuse the
-        persisted decision — a large cold prefill must never become
-        "coalesceable" when only its final <=cap tokens remain (its tail chunk
-        must not be deferred). Undecided in-flight requests (admitted before
-        coalescing was relevant) are conservatively NOT coalesceable."""
+        the waiting queue — UNCONDITIONALLY, whether or not that step is
+        throttled (``num_uncomputed_tokens`` = the ORIGINAL uncached prefill
+        size, prefix-cache hits excluded) — and persisted on the request. Later
+        checks pass ``num_uncomputed_tokens=None`` and reuse the persisted
+        decision: a large cold prefill can never become "coalesceable" when only
+        its final <=cap tokens remain (its tail chunk must not be deferred), and
+        a small prefill first admitted on a NORMAL step is still coalesceable
+        for its later chunks. Undecided requests (e.g. admitted before the
+        scheduler restarted) are conservatively NOT coalesceable."""
         if request.coalesceable_prefill is None and num_uncomputed_tokens is not None:
             cap = self.scheduler_config.prefill_coalesce_max_tokens
             request.coalesceable_prefill = cap <= 0 or num_uncomputed_tokens <= cap
@@ -811,6 +813,16 @@ class Scheduler(SchedulerInterface):
                 new_encoder_compute_budget = encoder_compute_budget
                 pad_spec_decode = False
 
+                # Classify prefill-coalescing eligibility at the request's FIRST
+                # scheduling attempt, regardless of throttle state, so a small
+                # prefill first admitted on a normal step is still coalesceable
+                # for its later chunks (num_computed_tokens counts prefix-cache
+                # hits, so this is the original uncached suffix size).
+                if request.coalesceable_prefill is None:
+                    self._is_coalesceable_prefill(
+                        request, request.num_tokens - num_computed_tokens
+                    )
+
                 if load_kv_async:
                     # KVTransfer: loading remote KV, do not allocate for new work.
                     assert num_external_computed_tokens > 0
@@ -818,16 +830,12 @@ class Scheduler(SchedulerInterface):
                 elif (
                     defer_prefills
                     and num_computed_tokens < request.num_tokens - 1
-                    and self._is_coalesceable_prefill(
-                        request, request.num_tokens - num_computed_tokens
-                    )
+                    and self._is_coalesceable_prefill(request)
                 ):
                     # Prefill coalescing: defer this step's local prefill compute
-                    # to a cadence-aligned step. The eligibility decision is made
-                    # HERE (first scheduling attempt: num_computed_tokens counts
-                    # prefix-cache hits, so this is the original uncached suffix
-                    # size) and persisted. Large (cold) prefills fall through and
-                    # are admitted immediately (TTFT not delayed).
+                    # to a cadence-aligned step (eligibility persisted above).
+                    # Large (cold) prefills fall through and are admitted
+                    # immediately (TTFT not delayed).
                     break
                 else:
                     # Number of tokens to be scheduled.

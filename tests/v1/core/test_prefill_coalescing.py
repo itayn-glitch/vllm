@@ -146,3 +146,31 @@ def test_should_throttle_prefills_cadence():
     eng.prefill_schedule_interval = 1
     eng._prefill_step_counter = 3
     assert eng._should_throttle_prefills() is False
+
+
+def test_small_prefill_classified_on_normal_step_then_coalesced():
+    """Classification-gap regression: a small prefill first admitted on a
+    NORMAL (non-throttled) step must still be classified (from its original
+    uncached size) so its later in-flight chunks coalesce on throttled steps."""
+    scheduler = _scheduler_with_running_decode(
+        max_num_batched_tokens=128, max_model_len=2048
+    )
+    small = create_requests(1, num_tokens=200, req_ids=["small-1"])[0]
+    scheduler.add_request(small)
+
+    # First scheduling attempt on a NORMAL step: chunk 1 is scheduled AND the
+    # request is classified coalesceable (200 <= cap 256).
+    out = scheduler.schedule(throttle_prefills=False)
+    assert out.num_scheduled_tokens.get("small-1", 0) > 0
+    assert small.coalesceable_prefill is True
+    assert small.num_computed_tokens < small.num_prompt_tokens, "must be chunked"
+    scheduler.update_from_output(out, _output_for(scheduler))
+
+    # Later THROTTLED step: the in-flight chunk defers (decode still runs).
+    out = scheduler.schedule(throttle_prefills=True)
+    assert "small-1" not in out.num_scheduled_tokens
+    scheduler.update_from_output(out, _output_for(scheduler))
+
+    # Cadence-aligned step: the remaining chunk is admitted.
+    out = scheduler.schedule(throttle_prefills=False)
+    assert out.num_scheduled_tokens.get("small-1", 0) > 0
