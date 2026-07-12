@@ -338,6 +338,39 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
             return self.scheduler_manager.take_events()
         return []
 
+    # --- Metrics (M1-M10): exposed via the standard vLLM metrics endpoint ---
+
+    def get_kv_connector_stats(self):
+        if self.scheduler_manager is not None:
+            return self.scheduler_manager.get_stats()
+        return None
+
+    @classmethod
+    def build_kv_connector_stats(cls, data: dict[str, Any] | None = None):
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
+            OffloadingConnectorStats,
+        )
+
+        return (
+            OffloadingConnectorStats(data=data)
+            if data is not None
+            else OffloadingConnectorStats()
+        )
+
+    @classmethod
+    def build_prom_metrics(
+        cls,
+        vllm_config: VllmConfig,
+        metric_types,
+        labelnames,
+        per_engine_labelvalues,
+    ):
+        from vllm.v1.simple_kv_offload.metrics import SimpleOffloadPromMetrics
+
+        return SimpleOffloadPromMetrics(
+            vllm_config, metric_types, labelnames, per_engine_labelvalues
+        )
+
     # NOTE: Workers are not contacted. In-flight transfers drain naturally,
     # and stale completions are ignored by the guarded
     # SimpleCPUOffloadScheduler._process_store_event().

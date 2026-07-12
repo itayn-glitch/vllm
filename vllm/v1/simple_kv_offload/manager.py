@@ -185,6 +185,14 @@ class SimpleCPUOffloadScheduler:
         self._load_event_counter: int = 0
         self._store_event_counter: int = 0
 
+        # Metrics accumulators (deltas since last get_stats; see metrics.py).
+        self._m_pageout_blocks: int = 0
+        self._m_pagein_blocks: int = 0
+        self._m_store_skipped: int = 0
+        self._last_store_pool_full: bool = False
+        # Copy-thread health, learned from worker metadata (0 once disabled).
+        self._copy_thread_alive: int = 1
+
         # For TP/PP: track partial store completions across steps.
         # Events must be reported by all world_size workers before considered complete.
         self._expected_worker_count = vllm_config.parallel_config.world_size
@@ -428,7 +436,11 @@ class SimpleCPUOffloadScheduler:
     ) -> SimpleCPUOffloadMetadata:
         # --- Stores ---
         store_event = -1
+        self._last_store_pool_full = False
         store_gpu, store_cpu, store_req_ids = self.prepare_store_specs(scheduler_output)
+        self._m_pageout_blocks += len(store_gpu)
+        if self._last_store_pool_full:
+            self._m_store_skipped += 1
         if store_gpu:
             store_event = self._store_event_counter
             self._store_event_counter += 1
@@ -457,6 +469,7 @@ class SimpleCPUOffloadScheduler:
         if load_req_ids:
             load_event = self._load_event_counter
             self._load_event_counter += 1
+            self._m_pagein_blocks += len(load_gpu)
             for req_id in load_req_ids:
                 self._reqs_to_load[req_id].load_event = load_event
             self._load_event_to_reqs[load_event] = load_req_ids
@@ -503,6 +516,7 @@ class SimpleCPUOffloadScheduler:
         free_queue = gpu_pool.free_block_queue
         cpu_pool = self.cpu_block_pool
         num_cpu_free = cpu_pool.get_num_free_blocks()
+        self._last_store_pool_full = num_cpu_free == 0  # M7 signal
         # Page-out rate limit: cap stores per step (0 = unlimited).
         store_cap = num_cpu_free
         if self._max_store_blocks_per_step > 0:
@@ -581,11 +595,14 @@ class SimpleCPUOffloadScheduler:
         if gpu_block_pool is None:
             return [], [], []
         cpu_block_pool = self.cpu_block_pool
-        num_free = cpu_block_pool.get_num_free_blocks()
+        raw_free = cpu_block_pool.get_num_free_blocks()
+        num_free = raw_free
         # Page-out rate limit: cap stores this step (0 = unlimited). Uncapped
         # blocks are retried next step via the per-group cursor.
         if self._max_store_blocks_per_step > 0:
             num_free = min(num_free, self._max_store_blocks_per_step)
+        # M7 signal: genuine pool exhaustion (not the rate cap).
+        self._last_store_pool_full = raw_free == 0
         kv_cache_groups = self.cpu_kv_cache_config.kv_cache_groups
         num_groups = len(kv_cache_groups)
         # Dedup against blocks already scheduled.
@@ -725,6 +742,7 @@ class SimpleCPUOffloadScheduler:
             return
         if meta.offload_failed and not self._disabled:
             self._disabled = True
+            self._copy_thread_alive = 0
             logger.error(
                 "KV-offload copy thread failed on a worker; disabling offload "
                 "process-wide and degrading to re-prefill. Restart the engine "
@@ -827,6 +845,31 @@ class SimpleCPUOffloadScheduler:
         return bool(
             self._store_event_to_blocks or self._abandoned_store_event_to_blocks
         )
+
+    def get_stats(self):
+        """Snapshot connector metrics for the standard vLLM metrics endpoint
+        (M1/M5/M7/M9/M10). Counters report the delta since the last call;
+        gauges report the current value. See metrics.py."""
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
+            OffloadingConnectorStats,
+        )
+        from vllm.v1.simple_kv_offload.metrics import MetricName
+
+        stats = OffloadingConnectorStats()
+        stats.increase_counter(MetricName.PAGEOUT_BLOCKS, self._m_pageout_blocks)
+        stats.increase_counter(MetricName.PAGEIN_BLOCKS, self._m_pagein_blocks)
+        stats.increase_counter(MetricName.STORE_SKIPPED, self._m_store_skipped)
+        used = self.num_cpu_blocks - self.cpu_block_pool.get_num_free_blocks()
+        util = used / self.num_cpu_blocks if self.num_cpu_blocks else 0.0
+        stats.set_gauge(MetricName.POOL_UTILIZATION, util)
+        stats.set_gauge(
+            MetricName.BLOCKS_INFLIGHT, len(self._in_flight_store_gpu_blocks)
+        )
+        stats.set_gauge(MetricName.COPY_THREAD_ALIVE, self._copy_thread_alive)
+        self._m_pageout_blocks = 0
+        self._m_pagein_blocks = 0
+        self._m_store_skipped = 0
+        return stats
 
     def request_finished(
         self,
