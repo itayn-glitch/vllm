@@ -43,6 +43,10 @@ class DmaCopyBackend:
         self._lock: threading.Lock = threading.Lock()
         self._failed_store_events: set[int] = set()
         self._failed_load_events: set[int] = set()
+        # GPU block ids of failed loads, reported via the worker's
+        # get_block_ids_with_load_errors() so the scheduler recomputes those
+        # blocks instead of decoding on never-copied KV.
+        self._failed_load_gpu_blocks: set[int] = set()
 
     def init(
         self,
@@ -97,6 +101,14 @@ class DmaCopyBackend:
             self._failed_load_events = set()
             return failed
 
+    def pop_failed_load_gpu_blocks(self) -> set[int]:
+        """Drain GPU block ids whose H2D load failed (never/partially copied).
+        Reported as invalid_block_ids so the scheduler recomputes them."""
+        with self._lock:
+            failed = self._failed_load_gpu_blocks
+            self._failed_load_gpu_blocks = set()
+            return failed
+
     def launch_copy(
         self,
         src_blocks: list[int],
@@ -129,13 +141,17 @@ class DmaCopyBackend:
         if self._thread is not None:
             self._thread.join(timeout=5.0)
 
-    def _mark_failed(self, is_store: bool, event_idx: int) -> None:
+    def _mark_failed(
+        self, is_store: bool, event_idx: int, dst_blocks: list[int]
+    ) -> None:
         with self._lock:
             self._alive = False
             if is_store:
                 self._failed_store_events.add(event_idx)
             else:
                 self._failed_load_events.add(event_idx)
+                # For loads, dst = the GPU blocks that now hold garbage.
+                self._failed_load_gpu_blocks.update(dst_blocks)
 
     def _copy_loop(
         self,
@@ -171,7 +187,7 @@ class DmaCopyBackend:
                         stream.wait_event(wait_event)
                     copy_blocks(src_blocks, dst_blocks, params)
                 else:
-                    self._mark_failed(is_store, event_idx)
+                    self._mark_failed(is_store, event_idx, dst_blocks)
             except Exception:
                 logger.exception(
                     "KV-offload DMA copy failed (is_store=%s, event=%d); "
@@ -179,7 +195,7 @@ class DmaCopyBackend:
                     is_store,
                     event_idx,
                 )
-                self._mark_failed(is_store, event_idx)
+                self._mark_failed(is_store, event_idx, dst_blocks)
             event = torch.Event()
             event.record(stream)
             events_list.append((event_idx, event))

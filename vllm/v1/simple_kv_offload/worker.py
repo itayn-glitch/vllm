@@ -271,12 +271,21 @@ class SimpleCPUOffloadWorker:
         """Health of the background DMA copy thread (finding #1 / metric M9)."""
         return self._backend.is_alive()
 
+    def get_block_ids_with_load_errors(self) -> set[int]:
+        """GPU blocks whose H2D page-in failed (garbage contents). Reported
+        as invalid_block_ids so the scheduler recomputes those tokens instead
+        of decoding on never-copied KV. Per the KVConnectorBase_V1 contract
+        the request is still reported via get_finished (our drain-mode event
+        guarantees that); its failed blocks appear here in the same pass."""
+        return self._backend.pop_failed_load_gpu_blocks()
+
     def build_connector_worker_meta(self) -> SimpleCPUOffloadWorkerMetadata | None:
         """Return completed store events and any copy-thread failure signals."""
         failed_store_events = self._backend.pop_failed_store_events()
-        # Drain (and ignore for routing) failed loads: their completion event is
-        # already reported via finished_recving so the request drains rather
-        # than hanging; the process-level disable prevents further loads.
+        # Failed-load *events* are drained here (their GPU blocks are routed
+        # separately through get_block_ids_with_load_errors -> recompute; the
+        # completion event already flows via finished_recving so nothing
+        # hangs). The process-level disable prevents further loads.
         self._backend.pop_failed_load_events()
         offload_failed = not self._backend.is_alive()
         if not self._completed_store_events and not failed_store_events and (
