@@ -837,6 +837,62 @@ class TritonAttentionImpl(AttentionImpl):
             if miss_reason is None:
                 return output
 
+        # FA4 (CuTeDSL SM90) small-q route for GLOBAL-layer warm-suffix prefill,
+        # gated (default off). Takes the q in [MIN_Q, MAX_Q) bucket that the M7
+        # flash-global kernel serves at ~1.1ms/fire (latency-bound sequential
+        # page-16 K-loop, 1 CTA/SM); FA4's paged split-KV path with a real
+        # combine runs it in ~215-270us (see smallq_global_prefill.py). fp8
+        # query passthrough (Arm-B arithmetic contract) — a bf16 query has no
+        # scale, fail closed to the M7 route below. q >= MAX_Q (big cold
+        # chunks) and any gate miss fall through to M7/unified unchanged
+        # (MERGE, never replace). Runs eager — prefill is never CUDA-graph
+        # captured.
+        if (
+            envs.VLLM_WONDERFUL_SMALLQ_GLOBAL
+            and self.attn_type == AttentionType.DECODER
+            and key_cache.shape[-1] == 512
+            and self.sliding_window == (-1, -1)
+            and envs.VLLM_WONDERFUL_SMALLQ_GLOBAL_MIN_Q
+            <= max_seqlen_q
+            < envs.VLLM_WONDERFUL_SMALLQ_GLOBAL_MAX_Q
+            and key_cache.dtype == self.fp8_dtype
+            and query.dtype == self.fp8_dtype
+            and attn_metadata.causal is True
+            and self._kv_quant_mode == KVQuantMode.FP8_PER_TENSOR
+            and not self._is_per_token_head_quant
+            and not self.logits_soft_cap
+            and self.sinks is None
+            and output_scale is None
+        ):
+            from vllm.v1.attention.ops.smallq_global_prefill import (
+                smallq_global_prefill_attention,
+            )
+            self._smallq_global_fire_count = (
+                getattr(self, "_smallq_global_fire_count", 0) + 1
+            )
+            if self._smallq_global_fire_count % 100 == 1:
+                logger.info(
+                    "SMALLQ_GLOBAL fired count=%d max_seqlen_q=%d "
+                    "max_seqlen_k=%d",
+                    self._smallq_global_fire_count, max_seqlen_q, max_seqlen_k,
+                )
+            smallq_global_prefill_attention(
+                query=query[:num_actual_tokens],
+                key_cache=key_cache,
+                value_cache=value_cache,
+                out=output[:num_actual_tokens],
+                cu_seqlens_q=cu_seqlens_q,
+                max_seqlen_q=max_seqlen_q,
+                max_seqlen_k=max_seqlen_k,
+                seqused_k=seqused_k,
+                block_table=block_table,
+                q_descale=layer._q_scale.expand(descale_shape),
+                k_descale=k_descale,
+                v_descale=v_descale,
+                softmax_scale=self.scale,
+            )
+            return output
+
         # Flash-fp8 for GLOBAL head-512 prefill+verify (q>1), gated (default off).
         # q=1 decode and all sliding/local layers stay on the promoted Triton kernels
         # (flash loses there). fp8 query is dequantized to bf16 (the fp8-dequant paged
