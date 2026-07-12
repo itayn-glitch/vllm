@@ -107,6 +107,13 @@ class TritonAttentionMetadata:
     mm_prefix_range: dict[int, list[tuple[int, int]]] | None = None
     mm_prefix_range_tensor: torch.Tensor | None = None
 
+    # FA4 SWA-prefill gather indices, precomputed in the builder from host-side
+    # seq_lens (no device syncs on the forward hot path). Only populated on
+    # prefill-shaped batches when VLLM_WONDERFUL_FA4_SWA_PREFILL is on.
+    fa4_gather_seq_ids: torch.Tensor | None = None  # [total_k] int64
+    fa4_within_pos: torch.Tensor | None = None      # [total_k] int64
+    fa4_cu_seqlens_k: torch.Tensor | None = None    # [num_seqs+1] int32
+
 
 class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMetadata]):
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.ALWAYS
@@ -292,6 +299,38 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
             attn_metadata.mm_prefix_range_tensor = compute_mm_prefix_range_tensor(
                 mm_ranges, num_reqs, seq_lens.device
             )
+
+        # FA4 SWA-prefill: precompute the fp8-paged->bf16-varlen gather indices
+        # here, where seq_lens are known on host — the naive per-forward-call
+        # construction measured a flat ~0.6-0.8 ms host-sync tax (.item() +
+        # repeat_interleave sizing) that erased the FA4 win at short prefill.
+        # Prefill batches are never CUDA-graph captured (capture is uniform
+        # decode, max_query_len = 1 + num_spec < MIN_Q), so this stays eager.
+        if (
+            envs.VLLM_WONDERFUL_FA4_SWA_PREFILL
+            and max_query_len >= envs.VLLM_WONDERFUL_FA4_SWA_PREFILL_MIN_Q
+        ):
+            seq_lens_cpu = common_attn_metadata.seq_lens_cpu[:num_reqs]
+            total_k = int(seq_lens_cpu.sum())
+            if total_k > 0:
+                device = seq_lens.device
+                lens_dev = seq_lens[:num_reqs].to(torch.long)
+                cu_k = torch.zeros(
+                    num_reqs + 1, device=device, dtype=torch.int32
+                )
+                cu_k[1:] = lens_dev.cumsum(0).to(torch.int32)
+                seq_ids = torch.repeat_interleave(
+                    torch.arange(num_reqs, device=device),
+                    lens_dev,
+                    output_size=total_k,
+                )
+                within_pos = (
+                    torch.arange(total_k, device=device)
+                    - cu_k[seq_ids].to(torch.long)
+                )
+                attn_metadata.fa4_gather_seq_ids = seq_ids
+                attn_metadata.fa4_within_pos = within_pos
+                attn_metadata.fa4_cu_seqlens_k = cu_k
 
         return attn_metadata
 
@@ -877,6 +916,9 @@ class TritonAttentionImpl(AttentionImpl):
                 window_left=self.sliding_window[0],
                 softcap=self.logits_soft_cap or 0.0,
                 sinks=self.sinks,
+                gather_seq_ids=attn_metadata.fa4_gather_seq_ids,
+                within_pos=attn_metadata.fa4_within_pos,
+                cu_seqlens_k=attn_metadata.fa4_cu_seqlens_k,
             )
             return output
 

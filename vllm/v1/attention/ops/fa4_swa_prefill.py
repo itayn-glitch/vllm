@@ -80,12 +80,20 @@ def fa4_swa_prefill_attention(
     window_left: int,
     softcap: float,
     sinks: torch.Tensor | None,
+    gather_seq_ids: torch.Tensor | None = None,
+    within_pos: torch.Tensor | None = None,
+    cu_seqlens_k: torch.Tensor | None = None,
 ) -> None:
     """Route a Gemma-4 SWA prefill batch through FA4 Arm-A (bf16).
 
     Dequant-gathers fp8 paged K/V into contiguous bf16 varlen buffers, dequants Q
     to bf16, and calls ``flash_attn_varlen_func`` with a left window. Writes the
     result in place into ``out``. Runs eager (prefill is not CUDA-graph captured).
+
+    ``gather_seq_ids``/``within_pos``/``cu_seqlens_k`` are the gather indices
+    precomputed in ``TritonAttentionMetadataBuilder.build`` (fast path, no host
+    syncs); if any is None a slow per-call construction is used (measured flat
+    ~0.6-0.8 ms tax — acceptable only as a fallback).
     """
     fa4_varlen = _get_fa4_varlen()
     device = query.device
@@ -99,24 +107,32 @@ def fa4_swa_prefill_attention(
         q = q.to(torch.bfloat16)
 
     # Per-token (seq_id, within-seq pos) index for the varlen K/V gather.
-    # PERF: this per-call index construction (the .item() host-sync +
-    # repeat_interleave/arange) measured a flat ~0.6-0.8 ms tax on the box
-    # (results/fa4-integ), which erases the FA4 win at short prefill (S~1k) and
-    # halves it at long S. The fix is to precompute gather_seq_ids / within_pos /
-    # cu_seqlens_k in TritonAttentionMetadataBuilder.build (seq_lens are known on
-    # host at prepare-inputs) and thread them in; with precomputed indices the
-    # full path measured 2.0x (S=1k) to 5.8x (S=9.7k) over prod Triton SWA.
-    lens = seqused_k.to(torch.long)
-    num_seqs = lens.shape[0]
-    total_k = int(lens.sum().item())
-    cu_seqlens_k = torch.zeros(num_seqs + 1, device=device, dtype=torch.int32)
-    cu_seqlens_k[1:] = lens.cumsum(0).to(torch.int32)
-    seq_ids = torch.repeat_interleave(
-        torch.arange(num_seqs, device=device), lens
-    )
-    within_pos = (
-        torch.arange(total_k, device=device) - cu_seqlens_k[seq_ids].to(torch.long)
-    )
+    # Fast path: indices precomputed in TritonAttentionMetadataBuilder.build.
+    # Fallback: per-call construction — the .item() host-sync +
+    # repeat_interleave/arange measured a flat ~0.6-0.8 ms tax on the box
+    # (results/fa4-integ), which erases the FA4 win at short prefill (S~1k);
+    # kept only for robustness (e.g. metadata built by a different builder).
+    if (
+        gather_seq_ids is not None
+        and within_pos is not None
+        and cu_seqlens_k is not None
+    ):
+        seq_ids = gather_seq_ids
+    else:
+        lens = seqused_k.to(torch.long)
+        num_seqs = lens.shape[0]
+        total_k = int(lens.sum().item())
+        cu_seqlens_k = torch.zeros(
+            num_seqs + 1, device=device, dtype=torch.int32
+        )
+        cu_seqlens_k[1:] = lens.cumsum(0).to(torch.int32)
+        seq_ids = torch.repeat_interleave(
+            torch.arange(num_seqs, device=device), lens
+        )
+        within_pos = (
+            torch.arange(total_k, device=device)
+            - cu_seqlens_k[seq_ids].to(torch.long)
+        )
 
     k_bf16 = _dequant_gather_kv(
         key_cache, block_table, seq_ids, within_pos, k_scale, block_size
