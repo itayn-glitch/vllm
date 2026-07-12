@@ -117,6 +117,9 @@ SERVED_MODEL_NAME = os.getenv("SERVED_MODEL_NAME", "wonderful/gemma-ttfs")
 PROXY_SOCK_READ_TIMEOUT_S = float(os.getenv("PROXY_SOCK_READ_TIMEOUT_S", "120"))
 # Path whose free space is exported as router_disk_free_bytes (ephemeral disk).
 ROUTER_DISK_PATH = os.getenv("ROUTER_DISK_PATH", "/")
+# Bearer token protecting the operational endpoints (/metrics, /router/stats).
+# Unset = open (dev/bench) with a loud boot warning; set in production.
+METRICS_TOKEN = os.getenv("METRICS_TOKEN", "").strip()
 HOP_HEADERS = {"connection", "keep-alive", "transfer-encoding", "te", "upgrade",
                "proxy-authenticate", "proxy-authorization", "content-length", "host"}
 
@@ -894,6 +897,23 @@ async def _start_prewarm(app: web.Application) -> None:
     app["prewarm_task"] = asyncio.create_task(_prewarm(app))
 
 
+def _authed(handler):
+    """Bearer-token gate for operational/introspection routes.
+
+    When METRICS_TOKEN is set, require `Authorization: Bearer <token>` and
+    401 otherwise. /health (LB probes) and /v1/* (data plane, guarded by the
+    platform's own auth) are deliberately NOT wrapped. When unset, behavior
+    stays open (dev/bench) — a loud boot WARNING flags the exposure.
+    """
+    async def wrapped(request: web.Request):
+        if METRICS_TOKEN:
+            auth = request.headers.get("Authorization", "")
+            if auth != f"Bearer {METRICS_TOKEN}":
+                return web.json_response({"error": "unauthorized"}, status=401)
+        return await handler(request)
+    return wrapped
+
+
 async def make_app() -> web.Application:
     app = web.Application(client_max_size=64 * 1024 * 1024)
     app["client"] = ClientSession(
@@ -902,11 +922,16 @@ async def make_app() -> web.Application:
                               sock_read=PROXY_SOCK_READ_TIMEOUT_S),
         auto_decompress=False,
     )
+    if not METRICS_TOKEN:
+        log.warning(
+            "METRICS_TOKEN unset -> /metrics and /router/stats are UNAUTHENTICATED. "
+            "Set METRICS_TOKEN in production so operational endpoints require "
+            "'Authorization: Bearer <token>'.")
     app.router.add_get("/health", health)
-    app.router.add_get("/router/stats", stats)
+    app.router.add_get("/router/stats", _authed(stats))
     # Aggregated Prometheus endpoint: must precede the catch-all so /metrics is
     # served by the aggregator instead of being proxied to a single backend.
-    app.router.add_get("/metrics", metrics)
+    app.router.add_get("/metrics", _authed(metrics))
     app.router.add_route("*", "/{tail:.*}", proxy)
 
     app.on_startup.append(_start_prewarm)

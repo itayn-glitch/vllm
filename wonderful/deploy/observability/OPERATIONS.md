@@ -27,8 +27,20 @@ instances:
     metrics:
       - "router_*"          # router-native
       - "vllm:*"            # backend passthrough (already carries backend="i")
+    headers:
+      Authorization: "Bearer <METRICS_TOKEN>"   # v5.3+: operational endpoints are authenticated
     # backend label is preserved as a Datadog tag automatically
 ```
+
+### Operational-endpoint auth (v5.3+)
+
+`/metrics` and `/router/stats` require `Authorization: Bearer $METRICS_TOKEN`
+when the `METRICS_TOKEN` env var is set on the container (set it as a secret
+env in the Together deployment). Without the header they return **401**.
+`/health` is deliberately unauthenticated (platform LB probes), and `/v1/*`
+is untouched (guarded by the platform's own auth). If `METRICS_TOKEN` is
+unset the endpoints stay open (dev/bench) and the router logs a loud boot
+WARNING.
 
 Datadog name mapping (OpenMetrics v2): `router_requests_total` ->
 `gemma_router.requests.count`, `router_errors_total` -> `gemma_router.errors.count`,

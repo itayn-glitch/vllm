@@ -973,6 +973,62 @@ class TestMidStreamAbortRealHTTP(RouterTestBase):
         self.assertEqual(router.stream_abort_counts.get("upstream_timeout"), 1)
 
 
+class TestOperationalEndpointAuth(RouterTestBase):
+    """METRICS_TOKEN gates /metrics + /router/stats (401 without the bearer,
+    200 with); /health stays unauthenticated for LB probes; unset = open."""
+
+    def _run_app(self, token, check):
+        async def run():
+            from aiohttp import ClientSession
+            from aiohttp.test_utils import TestServer
+            old = router.METRICS_TOKEN
+            router.METRICS_TOKEN = token
+            try:
+                app = await router.make_app()
+                srv = TestServer(app)
+                await srv.start_server()
+                try:
+                    async with ClientSession() as c:
+                        return await check(c, f"http://127.0.0.1:{srv.port}")
+                finally:
+                    await srv.close()
+            finally:
+                router.METRICS_TOKEN = old
+        return asyncio.run(run())
+
+    def test_401_without_token_and_200_with(self):
+        async def check(c, base):
+            out = {}
+            for path in ("/metrics", "/router/stats"):
+                async with c.get(base + path) as r:
+                    out[path + ":none"] = r.status
+                async with c.get(base + path,
+                                 headers={"Authorization": "Bearer wrong"}) as r:
+                    out[path + ":wrong"] = r.status
+                async with c.get(base + path,
+                                 headers={"Authorization": "Bearer sekrit"}) as r:
+                    out[path + ":ok"] = r.status
+            return out
+        out = self._run_app("sekrit", check)
+        for path in ("/metrics", "/router/stats"):
+            self.assertEqual(out[path + ":none"], 401)
+            self.assertEqual(out[path + ":wrong"], 401)
+            self.assertEqual(out[path + ":ok"], 200)
+
+    def test_health_unaffected_by_token(self):
+        async def check(c, base):
+            async with c.get(base + "/health") as r:
+                return r.status
+        # /health must answer without auth (503 while warming or 200 — never 401)
+        self.assertIn(self._run_app("sekrit", check), (200, 503))
+
+    def test_open_when_token_unset(self):
+        async def check(c, base):
+            async with c.get(base + "/metrics") as r:
+                return r.status
+        self.assertEqual(self._run_app("", check), 200)
+
+
 class TestEntrypointSupervision(unittest.TestCase):
     """serve-entrypoint.sh runs under `set -e`; a bare `wait -n` on a crashed
     child exits the script BEFORE shutdown/reap. Prove the guard exists and
