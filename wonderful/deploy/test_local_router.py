@@ -734,5 +734,201 @@ class TestPrewarmMetricsGauge(RouterTestBase):
         self.assertIn('router_prewarm_state{state="running"} 0', out)
 
 
+# =====================================================================
+# audit/prod-readiness additions
+# =====================================================================
+
+class _FakeStreamResponse:
+    """Records prepare/write/write_eof without needing a real transport."""
+
+    def __init__(self, status=200):
+        self.status = status
+        self.headers = {}
+        self.prepared = False
+        self.eof = False
+        self.written = []
+
+    async def prepare(self, req):
+        self.prepared = True
+
+    async def write(self, chunk):
+        self.written.append(chunk)
+
+    async def write_eof(self):
+        self.eof = True
+
+
+class _FakeUp:
+    """Upstream response CM: yields chunks then optionally raises mid-stream."""
+
+    def __init__(self, status=200, headers=None, chunks=None, exc=None):
+        self.status = status
+        self.headers = headers or {}
+        self._chunks = chunks if chunks is not None else [b"data: a\n\n"]
+        self._exc = exc
+        self.content = self
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *e):
+        return False
+
+    async def iter_any(self):
+        for c in self._chunks:
+            yield c
+        if self._exc is not None:
+            raise self._exc
+
+
+class _ReqCM:
+    def __init__(self, up, aenter_exc):
+        self._up = up
+        self._aenter_exc = aenter_exc
+
+    async def __aenter__(self):
+        if self._aenter_exc is not None:
+            raise self._aenter_exc
+        return self._up
+
+    async def __aexit__(self, *e):
+        return False
+
+
+class _FakeReqClient:
+    def __init__(self, up=None, aenter_exc=None):
+        self._up = up
+        self._aenter_exc = aenter_exc
+
+    def request(self, method, url, data=None, headers=None):
+        return _ReqCM(self._up, self._aenter_exc)
+
+
+class _ProxyReq:
+    def __init__(self, client, headers=None,
+                 body=b'{"messages":[{"role":"user","content":"hi"}]}'):
+        self.method = "POST"
+        self.headers = headers or {}
+        self.rel_url = type("U", (), {"path": "/v1/chat/completions",
+                                      "path_qs": "/v1/chat/completions"})()
+        self.app = {"client": client}
+        self._body = body
+
+    async def read(self):
+        return self._body
+
+
+class TestProxyResilience(RouterTestBase):
+    """Spike/hang survival: mid-stream backend stalls must free the slot and be
+    counted, and a pre-stream failure must 502 -- never wedge or crash."""
+
+    def setUp(self):
+        super().setUp()
+        self._orig_sr = router.web.StreamResponse
+        router.web.StreamResponse = _FakeStreamResponse
+        router.error_counts = {}
+
+    def tearDown(self):
+        router.web.StreamResponse = self._orig_sr
+
+    def test_midstream_stall_ends_stream_counts_error_frees_slot(self):
+        up = _FakeUp(status=200, headers={"content-type": "text/event-stream"},
+                     chunks=[b"chunk1"], exc=asyncio.TimeoutError())
+        client = _FakeReqClient(up=up)
+        req = _ProxyReq(client, headers={"x-session-id": "S"})
+        resp = asyncio.run(router.proxy(req))
+        self.assertIsInstance(resp, _FakeStreamResponse)
+        self.assertTrue(resp.prepared)
+        self.assertTrue(resp.eof)                       # truncated cleanly
+        self.assertEqual(resp.written, [b"chunk1"])
+        self.assertEqual(router.error_counts.get(("proxy", "502")), 1)
+        self.assertEqual(router.inflight, [0, 0])       # slot freed
+
+    def test_prestream_failure_returns_502_frees_slot(self):
+        client = _FakeReqClient(aenter_exc=RuntimeError("connect refused"))
+        req = _ProxyReq(client, headers={"x-session-id": "S"})
+        resp = asyncio.run(router.proxy(req))
+        self.assertEqual(resp.status, 502)
+        self.assertEqual(router.error_counts.get(("proxy", "502")), 1)
+        self.assertEqual(router.inflight, [0, 0])
+
+    def test_cancelled_error_propagates_and_frees_slot(self):
+        # Client disconnect mid-stream -> CancelledError must NOT be swallowed
+        # (aiohttp needs it to abort the upstream), but the slot must free.
+        up = _FakeUp(chunks=[b"x"], exc=asyncio.CancelledError())
+        client = _FakeReqClient(up=up)
+        req = _ProxyReq(client, headers={"x-session-id": "S"})
+        with self.assertRaises(asyncio.CancelledError):
+            asyncio.run(router.proxy(req))
+        self.assertEqual(router.inflight, [0, 0])
+
+    def test_client_timeout_has_sock_read(self):
+        async def _mk():
+            app = await router.make_app()
+            to = app["client"].timeout
+            await app["client"].close()
+            return to
+        to = asyncio.run(_mk())
+        self.assertEqual(to.sock_read, router.PROXY_SOCK_READ_TIMEOUT_S)
+        self.assertEqual(to.sock_connect, 10)
+
+
+class TestLeakGauges(RouterTestBase):
+    """Prod-readiness leak/saturation gauges (will-we-notice signals)."""
+
+    def test_disk_gauges_rendered(self):
+        orig = router._disk_usage
+        router._disk_usage = lambda path=None: (123, 456)
+        try:
+            out = router._render_router_metrics()
+        finally:
+            router._disk_usage = orig
+        self.assertIn("router_disk_free_bytes 123", out)
+        self.assertIn("router_disk_total_bytes 456", out)
+
+    def test_disk_gauges_absent_when_unavailable(self):
+        orig = router._disk_usage
+        router._disk_usage = lambda path=None: (None, None)
+        try:
+            out = router._render_router_metrics()
+        finally:
+            router._disk_usage = orig
+        self.assertNotIn("router_disk_free_bytes", out)
+
+    def test_container_rss_gauge_rendered(self):
+        orig = router._container_rss_bytes
+        router._container_rss_bytes = lambda: 789
+        try:
+            out = router._render_router_metrics()
+        finally:
+            router._container_rss_bytes = orig
+        self.assertIn("router_container_rss_bytes 789", out)
+
+    def test_container_rss_gauge_absent_off_linux(self):
+        orig = router._container_rss_bytes
+        router._container_rss_bytes = lambda: None
+        try:
+            out = router._render_router_metrics()
+        finally:
+            router._container_rss_bytes = orig
+        self.assertNotIn("router_container_rss_bytes", out)
+
+    def test_uptime_gauge_present(self):
+        self.assertIn("router_uptime_seconds", router._render_router_metrics())
+
+    def test_disk_usage_real_returns_ints(self):
+        free, total = router._disk_usage("/")
+        self.assertIsInstance(free, int)
+        self.assertIsInstance(total, int)
+        self.assertGreater(total, 0)
+
+    def test_stats_includes_leak_fields(self):
+        req = type("R", (), {"app": {"client": None}})()
+        body = json.loads(asyncio.run(router.stats(req)).body.decode())
+        self.assertIn("uptime_s", body)
+        self.assertIn("disk_free_bytes", body)
+        self.assertIn("container_rss_bytes", body)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

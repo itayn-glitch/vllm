@@ -72,12 +72,14 @@ import hashlib
 import json
 import logging
 import os
+import shutil
 import time
 from collections import OrderedDict
 
 from aiohttp import ClientSession, ClientTimeout, TCPConnector, web
 
 log = logging.getLogger("router")
+_START_TIME = time.time()
 logging.basicConfig(level=logging.INFO, format="[router] %(asctime)s %(levelname)s %(message)s")
 
 GPU_COUNT = int(os.getenv("GPU_COUNT", "1"))
@@ -107,6 +109,14 @@ PREWARM_MIN_CACHED_FRACTION = float(os.getenv("PREWARM_MIN_CACHED_FRACTION", "0.
 # (engine load + CUDA-graph capture is minutes; keep generous).
 WORKER_LOAD_TIMEOUT_S = float(os.getenv("WORKER_LOAD_TIMEOUT_S", "1800"))
 SERVED_MODEL_NAME = os.getenv("SERVED_MODEL_NAME", "wonderful/gemma-ttfs")
+# Spike/hang survival: a backend that stalls (stops sending bytes) for longer
+# than this aborts the proxied request -> frees the inflight slot + records a
+# proxy error, instead of wedging forever (the client timeout was total=None,
+# sock_read=None). Generous vs normal inter-token gaps; catches a SIGSTOP'd /
+# CUDA-hung / deadlocked engine that still holds the TCP connection open.
+PROXY_SOCK_READ_TIMEOUT_S = float(os.getenv("PROXY_SOCK_READ_TIMEOUT_S", "120"))
+# Path whose free space is exported as router_disk_free_bytes (ephemeral disk).
+ROUTER_DISK_PATH = os.getenv("ROUTER_DISK_PATH", "/")
 HOP_HEADERS = {"connection", "keep-alive", "transfer-encoding", "te", "upgrade",
                "proxy-authenticate", "proxy-authorization", "content-length", "host"}
 
@@ -372,6 +382,8 @@ async def proxy(request: web.Request) -> web.StreamResponse:
     client: ClientSession = request.app["client"]
     inflight[idx] += 1
     total_reqs[idx] += 1
+    resp = None
+    prepared = False
     try:
         async with client.request(request.method, url, data=body, headers=fwd) as up:
             if up.status >= 400:
@@ -382,6 +394,7 @@ async def proxy(request: web.Request) -> web.StreamResponse:
                     resp.headers[k] = v
             resp.headers["x-router-backend"] = str(idx)
             await resp.prepare(request)          # chunked; no buffering
+            prepared = True
             async for chunk in up.content.iter_any():
                 await resp.write(chunk)           # flushes per chunk (SSE-safe)
             await resp.write_eof()
@@ -391,6 +404,16 @@ async def proxy(request: web.Request) -> web.StreamResponse:
     except Exception as e:  # noqa: BLE001
         _bump_error("proxy", 502)
         log.error("proxy error to backend %d %s: %r", idx, url, e)
+        if prepared:
+            # Headers already flushed to the client (mid-stream backend stall /
+            # sock_read timeout / RST): we cannot switch to a 502 body, so end
+            # the truncated stream cleanly. The failure is still counted in
+            # router_errors_total{kind="proxy"} so it stays visible.
+            try:
+                await resp.write_eof()
+            except Exception:  # noqa: BLE001
+                pass
+            return resp
         return web.json_response({"error": f"router: backend {idx} failed: {e!r}"}, status=502)
     finally:
         inflight[idx] -= 1
@@ -506,6 +529,45 @@ def _aggregate_backend_metrics(backend_texts) -> str:
     return "\n".join(out)
 
 
+def _disk_usage(path: str = None):
+    """(free_bytes, total_bytes) for the writable/ephemeral path, or (None, None)."""
+    try:
+        u = shutil.disk_usage(path or ROUTER_DISK_PATH)
+        return u.free, u.total
+    except Exception:  # noqa: BLE001
+        return None, None
+
+
+def _container_rss_bytes():
+    """Summed VmRSS of every process in the container (router + all engines).
+
+    The router shares the container PID namespace with the vLLM workers, so
+    walking /proc/<pid>/status VmRSS yields whole-container RSS -- the single
+    gauge that reveals a sustained memory leak (router session map growth OR
+    engine RSS creep) so it can be alerted on. Returns None off Linux / when
+    /proc is unavailable (gauge is then simply not emitted).
+    """
+    total = 0
+    found = False
+    try:
+        pids = os.listdir("/proc")
+    except OSError:
+        return None
+    for pid in pids:
+        if not pid.isdigit():
+            continue
+        try:
+            with open(f"/proc/{pid}/status") as f:
+                for line in f:
+                    if line.startswith("VmRSS:"):
+                        total += int(line.split()[1]) * 1024   # kB -> bytes
+                        found = True
+                        break
+        except (OSError, ValueError):
+            continue
+    return total if found else None
+
+
 def _render_router_metrics() -> str:
     """Router-native Prometheus counters/gauges (no backend scrape needed)."""
     L = []
@@ -561,6 +623,26 @@ def _render_router_metrics() -> str:
     L.append("# HELP router_prewarm_failures_total Terminal prewarm failed/timeout transitions since start.")
     L.append("# TYPE router_prewarm_failures_total counter")
     L.append(f"router_prewarm_failures_total {prewarm_failures}")
+
+    # --- prod-readiness leak/saturation gauges (audit/prod-readiness) ---
+    L.append("# HELP router_uptime_seconds Seconds since the router process started.")
+    L.append("# TYPE router_uptime_seconds gauge")
+    L.append(f"router_uptime_seconds {round(time.time() - _START_TIME, 1)}")
+
+    free, total = _disk_usage()
+    if free is not None:
+        L.append("# HELP router_disk_free_bytes Free bytes on the router's writable/ephemeral path.")
+        L.append("# TYPE router_disk_free_bytes gauge")
+        L.append(f"router_disk_free_bytes {free}")
+        L.append("# HELP router_disk_total_bytes Total bytes on the router's writable/ephemeral path.")
+        L.append("# TYPE router_disk_total_bytes gauge")
+        L.append(f"router_disk_total_bytes {total}")
+
+    rss = _container_rss_bytes()
+    if rss is not None:
+        L.append("# HELP router_container_rss_bytes Summed VmRSS of all processes in the container (router + engines).")
+        L.append("# TYPE router_container_rss_bytes gauge")
+        L.append(f"router_container_rss_bytes {rss}")
     return "\n".join(L)
 
 
@@ -607,6 +689,9 @@ async def stats(request: web.Request) -> web.Response:
         "errors": {f"{k[0]}:{k[1]}": v for k, v in error_counts.items()},
         "prewarm": prewarm.snapshot(),
         "prewarm_failures": prewarm_failures,
+        "uptime_s": round(time.time() - _START_TIME, 1),
+        "disk_free_bytes": _disk_usage()[0],
+        "container_rss_bytes": _container_rss_bytes(),
         "time": time.time(),
     })
 
@@ -786,7 +871,8 @@ async def make_app() -> web.Application:
     app = web.Application(client_max_size=64 * 1024 * 1024)
     app["client"] = ClientSession(
         connector=TCPConnector(limit=0),
-        timeout=ClientTimeout(total=None, sock_connect=10),
+        timeout=ClientTimeout(total=None, sock_connect=10,
+                              sock_read=PROXY_SOCK_READ_TIMEOUT_S),
         auto_decompress=False,
     )
     app.router.add_get("/health", health)

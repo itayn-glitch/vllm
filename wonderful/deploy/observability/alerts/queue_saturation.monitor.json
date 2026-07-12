@@ -1,0 +1,15 @@
+{
+  "name": "[gemma-ttfs] Backend queue depth saturated (spike / capacity)",
+  "type": "query alert",
+  "query": "avg(last_5m):avg:vllm:num_requests_waiting{*} by {host,backend} > 12",
+  "message": "A Gemma engine's scheduler waiting-queue depth (vllm:num_requests_waiting, relabeled by backend through the router /metrics) stayed elevated over 5m.\n\n{{#is_warning}}WARNING: > 6 requests waiting (queue forming — TTFS degrading).{{/is_warning}}\n{{#is_alert}}CRITICAL: > 12 requests waiting (sustained saturation — queued turns wait behind a full max_num_seqs=24 batch; SSE connections sit with zero bytes until dequeued and can hit client/LB idle timeouts).{{/is_alert}}\n\nWhy it matters: at max_num_seqs=24 per engine, requests beyond the running batch queue. A deep, sustained queue is the spike-survival failure mode: first-token latency climbs, and because the router streams nothing until the backend emits its first byte there is no keepalive during the wait. Correlate with router_inflight, gemma.voice.ttft_ms / ttfs_ms, and non_200_rate.\n\nRunbook: confirm it's real load (router_requests_total rate) vs a wedged batch (a stuck sequence pinning slots). If real load and sustained, this replica is at capacity — scale replicas or raise DP. If one backend only, check for a hot session / affinity imbalance (router_overrides_total, per-backend assigned_sessions in /router/stats).\n\n@slack-gemma-serving",
+  "tags": ["service:gemma-ttfs", "team:voice", "component:vllm-engine", "signal:saturation"],
+  "priority": 3,
+  "options": {
+    "thresholds": { "critical": 12, "warning": 6 },
+    "notify_no_data": false,
+    "renotify_interval": 0,
+    "include_tags": true,
+    "require_full_window": false
+  }
+}

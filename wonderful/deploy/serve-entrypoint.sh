@@ -5,6 +5,11 @@
 # Env flag names verified against the fork's vllm/envs.py + model_runner.py.
 set -euo pipefail
 
+# Prod-readiness (audit/prod-readiness): never write core dumps. A segfaulting
+# engine can dump a multi-GB core into the container's writable layer and fill
+# the limited Together ephemeral disk (which then breaks prefix-cache / logging).
+ulimit -c 0 || true
+
 MODEL="${MODEL:-/models/gemma4-fp8}"              # RedHatAI/gemma-4-31B-it-FP8-Dynamic (mounted volume)
 DRAFT="${DRAFT:-/models/gemma4-assistant}"        # google/gemma-4-31B-it-assistant  (MTP draft; mounted)
 PORT="${PORT:-8000}"                              # router listen port (Together health/API)
@@ -89,14 +94,38 @@ serve_args=(
   "${EXTRA_SERVE[@]}"
 )
 
-# --- launch one worker per GPU on BACKEND_BASE_PORT+i, then exec the router on $PORT ---
+# --- launch one worker per GPU on BACKEND_BASE_PORT+i, then the router on $PORT ---
+# Prod-readiness: we supervise (do NOT `exec` the router) so that (a) bash reaps
+# child zombies, (b) if ANY worker OR the router exits we tear the whole
+# container down FAST (fail-fast -> Together restarts + re-prewarms) instead of
+# leaving the router to serve/503 against a dead engine for up to
+# WORKER_LOAD_TIMEOUT_S, and (c) SIGTERM from Together is forwarded for a clean
+# stop.
+pids=()
+
+shutdown() {
+  echo "[entrypoint] shutting down: signalling ${pids[*]}"
+  kill -TERM "${pids[@]}" 2>/dev/null || true
+}
+trap shutdown TERM INT
+
 for i in $(seq 0 $((GPU_COUNT - 1))); do
   wport=$((BACKEND_BASE_PORT + i))
   echo "[entrypoint] starting worker $i on GPU $i, port $wport"
   CUDA_VISIBLE_DEVICES=$i vllm serve "${MODEL}" --port "$wport" "${serve_args[@]}" \
     > >(sed -u "s/^/[w$i] /") 2>&1 &
+  pids+=($!)
 done
 
 echo "[entrypoint] starting session-sticky router on :$PORT ($GPU_COUNT backend(s))"
 export GPU_COUNT PORT BACKEND_BASE_PORT
-exec python /usr/local/bin/local_router.py
+python /usr/local/bin/local_router.py &
+pids+=($!)
+
+# Block until the FIRST child (any worker or the router) exits, then fail-fast.
+wait -n "${pids[@]}"
+ec=$?
+echo "[entrypoint] a child process exited (code $ec) -> tearing down container for restart"
+shutdown
+wait 2>/dev/null || true
+exit "$ec"
