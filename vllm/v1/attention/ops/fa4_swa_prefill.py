@@ -99,6 +99,13 @@ def fa4_swa_prefill_attention(
         q = q.to(torch.bfloat16)
 
     # Per-token (seq_id, within-seq pos) index for the varlen K/V gather.
+    # PERF: this per-call index construction (the .item() host-sync +
+    # repeat_interleave/arange) measured a flat ~0.6-0.8 ms tax on the box
+    # (results/fa4-integ), which erases the FA4 win at short prefill (S~1k) and
+    # halves it at long S. The fix is to precompute gather_seq_ids / within_pos /
+    # cu_seqlens_k in TritonAttentionMetadataBuilder.build (seq_lens are known on
+    # host at prepare-inputs) and thread them in; with precomputed indices the
+    # full path measured 2.0x (S=1k) to 5.8x (S=9.7k) over prod Triton SWA.
     lens = seqused_k.to(torch.long)
     num_seqs = lens.shape[0]
     total_k = int(lens.sum().item())
