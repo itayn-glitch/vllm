@@ -87,7 +87,7 @@ Emitted by the voice-agent client around each streaming completion. Tags:
 | `gemma.voice.ttfs_ms` | distribution | Time to first **speakable** chunk: earliest of 24 chars accumulated OR a sentence/clause boundary (incl. Hebrew sof-pasuq `׃`) — matches the serving harness definition. |
 | `gemma.voice.tool_latency_ms` | distribution | Tool round-trip wall time (caller marks start/complete). |
 | `gemma.voice.total_latency_ms` | distribution | Wall time until the stream is exhausted. |
-| `gemma.voice.cache_hit_pct` | gauge | `cached_tokens / prompt_tokens * 100` from usage. |
+| `gemma.voice.cache_hit_pct` | gauge | `cached_tokens / prompt_tokens * 100` from usage. **Together strips `usage.cached_tokens` (None) — do not alert on this in prod; the cache-hit alert uses server-side `vllm:prefix_cache_*` instead.** |
 
 A ddtrace span `gemma.voice.completion` carries the same values as span metrics
 + `session_id`. Everything degrades to a **no-op** if ddtrace / the Datadog
@@ -122,7 +122,7 @@ smoke non-200 rate 0/20; prewarm gate requires >=90% cached prefix.
 |---------|-----------|-------------|------------------|
 | `prewarm_failure` | `gemma_router.prewarm_failures.count` >= 1 in 5m | crit 1 | Replica out of LB (503) or serving cold-prefix — check `router_prewarm_state`, warmup file, re-roll. |
 | `non_200_rate` | non-200 / requests over 5m | warn 1% / crit 5% | Break down `router_errors_total` by kind/code; upstream => backend errors, proxy => backend unreachable (`router_backend_up`). |
-| `cache_hit_decline` | `gemma.voice.cache_hit_pct` 10m avg low | warn <80% / crit <60% | Prefix recompute — check prewarm, affinity churn (miss/rebind counters), KV eviction. |
+| `cache_hit_decline` | server-side `vllm:prefix_cache_hits_total / vllm:prefix_cache_queries_total` (as `gemma_router.vllm_prefix_cache_{hits,queries}.count`) 10m ratio low | warn <80% / crit <60% | Prefix recompute — check prewarm, affinity churn (miss/rebind counters), KV eviction. **Server-side by design:** Together strips `usage.cached_tokens` (always None), so the client `gemma.voice.cache_hit_pct` gauge is blind in prod; the engine counters on the aggregated `/metrics` are authoritative. |
 | `ttfs_p95` | `p95:gemma.voice.ttfs_ms` 10m | warn 600ms / crit 900ms | Split TTFT vs TTFS; correlate cache-hit, prewarm_ready, saturation; re-roll a hot replica. |
 
 ### Importing
