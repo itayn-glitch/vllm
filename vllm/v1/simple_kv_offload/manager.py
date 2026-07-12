@@ -75,6 +75,7 @@ class SimpleCPUOffloadScheduler:
         scheduler_block_size: int,
         hash_block_size: int,
         lazy_offload: bool = False,
+        max_store_blocks_per_step: int = 0,
     ):
         self.vllm_config = vllm_config
         self.kv_cache_config = kv_cache_config
@@ -152,6 +153,10 @@ class SimpleCPUOffloadScheduler:
 
         # Store metadata
         self._lazy_mode = lazy_offload
+        # Page-out rate limit: max blocks offloaded per step (0 = unlimited).
+        # Bounds D2H bandwidth so page-out does not contend with foreground
+        # decode/prefill under sustained eviction churn.
+        self._max_store_blocks_per_step = max(0, int(max_store_blocks_per_step))
         # Lazy mode: use a cursor to track the last scanned block in the GPU free queue.
         self._cursor: KVCacheBlock | None = None
         if self._lazy_mode:
@@ -498,6 +503,10 @@ class SimpleCPUOffloadScheduler:
         free_queue = gpu_pool.free_block_queue
         cpu_pool = self.cpu_block_pool
         num_cpu_free = cpu_pool.get_num_free_blocks()
+        # Page-out rate limit: cap stores per step (0 = unlimited).
+        store_cap = num_cpu_free
+        if self._max_store_blocks_per_step > 0:
+            store_cap = min(store_cap, self._max_store_blocks_per_step)
 
         # Validate cursor: stale if block was removed from free queue.
         if self._cursor is not None and self._cursor.ref_cnt > 0:
@@ -519,7 +528,7 @@ class SimpleCPUOffloadScheduler:
             node is not None
             and node is not tail
             and covered < self._target_free
-            and len(gpu_ids) < num_cpu_free
+            and len(gpu_ids) < store_cap
         ):
             last_visited = node
             bhash = node.block_hash
@@ -573,6 +582,10 @@ class SimpleCPUOffloadScheduler:
             return [], [], []
         cpu_block_pool = self.cpu_block_pool
         num_free = cpu_block_pool.get_num_free_blocks()
+        # Page-out rate limit: cap stores this step (0 = unlimited). Uncapped
+        # blocks are retried next step via the per-group cursor.
+        if self._max_store_blocks_per_step > 0:
+            num_free = min(num_free, self._max_store_blocks_per_step)
         kv_cache_groups = self.cpu_kv_cache_config.kv_cache_groups
         num_groups = len(kv_cache_groups)
         # Dedup against blocks already scheduled.

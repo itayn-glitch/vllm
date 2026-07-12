@@ -75,6 +75,9 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
             cpu_capacity_per_rank = explicit
 
         lazy_offload = bool(extra_config.get("lazy_offload", False))
+        max_store_blocks_per_step = int(
+            extra_config.get("max_store_blocks_per_step", 0)
+        )
 
         self.scheduler_manager: SimpleCPUOffloadScheduler | None = None
         self.worker_handler: SimpleCPUOffloadWorker | None = None
@@ -123,6 +126,7 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
                 scheduler_block_size=scheduler_block_size,
                 hash_block_size=hash_block_size,
                 lazy_offload=lazy_offload,
+                max_store_blocks_per_step=max_store_blocks_per_step,
             )
             # Pool must exceed GPU-KV or offload is pointless: a DRAM pool
             # smaller than GPU-KV gets churn-evicted before/as the GPU copy,

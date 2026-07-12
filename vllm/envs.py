@@ -2015,6 +2015,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_USE_SIMPLE_KV_OFFLOAD": lambda: bool(
         int(os.getenv("VLLM_USE_SIMPLE_KV_OFFLOAD", "0"))
     ),
+    # SimpleCPUOffloadConnector: lazy page-out mode. Offloads only blocks
+    # near GPU eviction instead of every session eagerly, cutting page-out
+    # (D2H) traffic so it does not contend with foreground decode/prefill.
+    # Injected into kv_connector_extra_config.lazy_offload.
+    "VLLM_KV_OFFLOAD_LAZY": lambda: bool(
+        int(os.getenv("VLLM_KV_OFFLOAD_LAZY", "0"))
+    ),
+    # SimpleCPUOffloadConnector: cap blocks offloaded (stored) per engine
+    # step to bound page-out bandwidth. 0 = unlimited. Injected into
+    # kv_connector_extra_config.max_store_blocks_per_step.
+    "VLLM_KV_OFFLOAD_MAX_STORE_BLOCKS_PER_STEP": lambda: int(
+        os.getenv("VLLM_KV_OFFLOAD_MAX_STORE_BLOCKS_PER_STEP", "0")
+    ),
     # Whether to enable dual cuda streams for LoRA computation
     # (used by both BaseLinearLayerWithLoRA and FusedMoEWithLoRA to
     # overlap the base layer compute with the LoRA fast path).

@@ -823,6 +823,19 @@ class VllmConfig:
             self.kv_transfer_config.kv_connector_extra_config.update(
                 {"cpu_bytes_to_use": kv_offloading_size * (1 << 30)}
             )
+            # SimpleCPUOffloadConnector page-out controls (env -> extra_config)
+            # unless already set explicitly via --kv-transfer-config.
+            if config_connector == "SimpleCPUOffloadConnector":
+                extra = self.kv_transfer_config.kv_connector_extra_config
+                if envs.VLLM_KV_OFFLOAD_LAZY and "lazy_offload" not in extra:
+                    extra["lazy_offload"] = True
+                if (
+                    envs.VLLM_KV_OFFLOAD_MAX_STORE_BLOCKS_PER_STEP > 0
+                    and "max_store_blocks_per_step" not in extra
+                ):
+                    extra["max_store_blocks_per_step"] = (
+                        envs.VLLM_KV_OFFLOAD_MAX_STORE_BLOCKS_PER_STEP
+                    )
         elif kv_offloading_backend == "lmcache":
             # Default to LMCache multi-process (MP) mode. The actual KV
             # storage capacity is managed by the standalone LMCache server
