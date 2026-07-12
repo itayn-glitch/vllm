@@ -12,9 +12,9 @@ The router (listening on Together's `:8000`) exposes three ops endpoints:
 
 | Endpoint        | Auth | What it is |
 |-----------------|------|------------|
-| `/health`       | none | 200 only when every backend is healthy AND the prewarm gate is ready; else 503. Used by Together's LB. |
-| `/router/stats` | none | JSON: per-backend inflight, assigned-session counts, stickiness counters, errors, prewarm snapshot. Human/debug view. |
-| `/metrics`      | none | **Aggregated Prometheus.** Router-native counters + every DP backend's own `/metrics`, each sample relabeled with `backend="<idx>"`. |
+| `/health`       | none (by design — LB probes) | 200 only when every backend is healthy AND the prewarm gate is ready; else 503. Used by Together's LB. |
+| `/router/stats` | `X-Metrics-Token` (v5.3+) | JSON: per-backend inflight, assigned-session counts, stickiness counters, errors, prewarm snapshot. Human/debug view. |
+| `/metrics`      | `X-Metrics-Token` (v5.3+) | **Aggregated Prometheus.** Router-native counters + every DP backend's own `/metrics`, each sample relabeled with `backend="<idx>"`. |
 
 Scrape `/metrics` with the Datadog Agent's OpenMetrics (Prometheus) check.
 Recommended check config (namespace `gemma_router`):
@@ -28,26 +28,44 @@ instances:
       - "router_*"          # router-native
       - "vllm:*"            # backend passthrough (already carries backend="i")
     headers:
-      Authorization: "Bearer <METRICS_TOKEN>"   # v5.3+: operational endpoints are authenticated
+      X-Metrics-Token: "<METRICS_TOKEN>"   # v5.3+: ops endpoints are authenticated
+    timeout: 10          # must stay > 5s: a hung backend costs the aggregator
+                         # up to 3s before it emits backend_up=0 for it
     # backend label is preserved as a Datadog tag automatically
 ```
 
 ### Operational-endpoint auth (v5.3+)
 
-`/metrics` and `/router/stats` require `Authorization: Bearer $METRICS_TOKEN`
-when the `METRICS_TOKEN` env var is set on the container (set it as a secret
-env in the Together deployment). Without the header they return **401**.
-`/health` is deliberately unauthenticated (platform LB probes), and `/v1/*`
-is untouched (guarded by the platform's own auth). If `METRICS_TOKEN` is
-unset the endpoints stay open (dev/bench) and the router logs a loud boot
-WARNING.
+`/metrics` and `/router/stats` require **`X-Metrics-Token: $METRICS_TOKEN`**
+(primary header — Together's public gateway consumes `Authorization: Bearer
+<together-key>`, so an external scraper cannot reuse Authorization) or
+`Authorization: Bearer $METRICS_TOKEN` (fallback for direct/dev access, e.g.
+an in-container or same-host scraper that does not traverse the gateway).
+Without a valid token they return **401**. `/health` is deliberately
+unauthenticated (platform LB probes), and `/v1/*` is untouched (guarded by
+the platform's own auth).
 
-Datadog name mapping (OpenMetrics v2): `router_requests_total` ->
-`gemma_router.requests.count`, `router_errors_total` -> `gemma_router.errors.count`,
-`router_prewarm_failures_total` -> `gemma_router.prewarm_failures.count`, gauges
-keep their name (`router_inflight` -> `gemma_router.inflight`). The monitor JSONs
-in `alerts/` assume this mapping — adjust if your check uses a different
-namespace.
+Fail-closed: when `PREWARM_REQUIRED=1` (the production marker, baked into
+the image) and `METRICS_TOKEN` is unset, the router **refuses to start**.
+Dev mode (`PREWARM_REQUIRED=0`) keeps warn-and-open behavior.
+
+Scrape paths: if scraping EXTERNALLY through Together's public gateway, send
+both headers — `Authorization: Bearer <together-key>` (gateway) and
+`X-Metrics-Token: <METRICS_TOKEN>` (router). If Together offers a private
+per-replica scrape path or an in-container Datadog agent, prefer that (no
+gateway hop, no double auth; `X-Metrics-Token` alone suffices).
+
+Datadog name mapping (OpenMetrics v2, NO rename mapping configured): the raw
+exposition name is kept and prefixed with the namespace; non-alphanumerics
+(the `vllm:` colon) become `_`; `*_total` counters submit as `.count`.
+Examples: `router_requests_total` -> `gemma_router.router_requests.count`,
+`router_backend_up` -> `gemma_router.router_backend_up`,
+`vllm:num_requests_waiting` -> `gemma_router.vllm_num_requests_waiting`,
+`vllm:prefix_cache_hits_total` -> `gemma_router.vllm_prefix_cache_hits.count`.
+The monitor JSONs in `alerts/` use these derived names. **Final validation
+requires one real ingestion round post-deploy** (the synthetic alert test
+below): check the actual metric names in Datadog's metric summary and adjust
+the monitors if your Agent version maps differently.
 
 ### Aggregation semantics (important)
 

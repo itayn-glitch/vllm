@@ -1003,17 +1003,62 @@ class TestOperationalEndpointAuth(RouterTestBase):
                 async with c.get(base + path) as r:
                     out[path + ":none"] = r.status
                 async with c.get(base + path,
-                                 headers={"Authorization": "Bearer wrong"}) as r:
+                                 headers={"X-Metrics-Token": "wrong"}) as r:
                     out[path + ":wrong"] = r.status
                 async with c.get(base + path,
+                                 headers={"X-Metrics-Token": "sekrit"}) as r:
+                    out[path + ":xtok"] = r.status
+                async with c.get(base + path,
                                  headers={"Authorization": "Bearer sekrit"}) as r:
-                    out[path + ":ok"] = r.status
+                    out[path + ":bearer"] = r.status
+                async with c.get(base + path,
+                                 headers={"Authorization": "Bearer wrong"}) as r:
+                    out[path + ":badbearer"] = r.status
             return out
         out = self._run_app("sekrit", check)
         for path in ("/metrics", "/router/stats"):
             self.assertEqual(out[path + ":none"], 401)
             self.assertEqual(out[path + ":wrong"], 401)
-            self.assertEqual(out[path + ":ok"], 200)
+            self.assertEqual(out[path + ":badbearer"], 401)
+            self.assertEqual(out[path + ":xtok"], 200)     # primary header
+            self.assertEqual(out[path + ":bearer"], 200)   # dev fallback
+
+    def test_prod_mode_fails_closed_without_token(self):
+        # PREWARM_REQUIRED=1 (production marker) + no METRICS_TOKEN
+        # -> startup must FAIL, never silently serve open ops endpoints.
+        async def boot():
+            old_req = router.PREWARM_REQUIRED
+            router.PREWARM_REQUIRED = True
+            try:
+                app = await router.make_app()
+                await app["client"].close()
+                return "started"
+            finally:
+                router.PREWARM_REQUIRED = old_req
+        old = router.METRICS_TOKEN
+        router.METRICS_TOKEN = ""
+        try:
+            with self.assertRaises(SystemExit):
+                asyncio.run(boot())
+        finally:
+            router.METRICS_TOKEN = old
+
+    def test_prod_mode_starts_with_token(self):
+        async def boot():
+            old_req = router.PREWARM_REQUIRED
+            router.PREWARM_REQUIRED = True
+            try:
+                app = await router.make_app()
+                await app["client"].close()
+                return True
+            finally:
+                router.PREWARM_REQUIRED = old_req
+        old = router.METRICS_TOKEN
+        router.METRICS_TOKEN = "sekrit"
+        try:
+            self.assertTrue(asyncio.run(boot()))
+        finally:
+            router.METRICS_TOKEN = old
 
     def test_health_unaffected_by_token(self):
         async def check(c, base):
@@ -1093,6 +1138,61 @@ exit "$ec"
         self.assertIn("CLEANUP_RAN", p.stdout)
         self.assertIn("LEFTOVER_CHILDREN=0", p.stdout)
         self.assertEqual(p.returncode, 137)
+
+    def test_clean_child_exit_without_sigterm_is_nonzero(self):
+        # A worker exiting 0 unexpectedly must still exit the container
+        # NONZERO (platform restart); SIGTERM shutdown must exit 0.
+        import subprocess
+        bash = self._modern_bash()
+        if not bash:
+            self.skipTest("needs bash >= 4.3 (wait -n); container bash is modern")
+        script = r'''
+set -euo pipefail
+pids=(); got_term=0
+shutdown() { kill -TERM "${pids[@]}" 2>/dev/null || true; }
+on_term() { got_term=1; shutdown; }
+trap on_term TERM INT
+sleep 0.2 & pids+=($!)          # exits CLEANLY, unexpectedly
+sleep 60 & pids+=($!)
+if wait -n "${pids[@]}"; then ec=0; else ec=$?; fi
+if [ "$got_term" -eq 1 ]; then ec=0; elif [ "$ec" -eq 0 ]; then echo FORCED_NONZERO; ec=1; fi
+shutdown; wait 2>/dev/null || true
+exit "$ec"
+'''
+        p = subprocess.run([bash, "-c", script], capture_output=True,
+                           text=True, timeout=30)
+        self.assertIn("FORCED_NONZERO", p.stdout)
+        self.assertEqual(p.returncode, 1)
+
+    def test_sigterm_shutdown_exits_zero(self):
+        import subprocess
+        bash = self._modern_bash()
+        if not bash:
+            self.skipTest("needs bash >= 4.3 (wait -n); container bash is modern")
+        script = r'''
+set -euo pipefail
+pids=(); got_term=0
+shutdown() { kill -TERM "${pids[@]}" 2>/dev/null || true; }
+on_term() { got_term=1; shutdown; }
+trap on_term TERM INT
+sleep 60 & pids+=($!)
+sleep 60 & pids+=($!)
+( sleep 0.2; kill -TERM $$ ) &   # platform-style SIGTERM to the supervisor
+if wait -n "${pids[@]}"; then ec=0; else ec=$?; fi
+if [ "$got_term" -eq 1 ]; then echo TERM_CLEAN; ec=0; elif [ "$ec" -eq 0 ]; then ec=1; fi
+shutdown; wait 2>/dev/null || true
+exit "$ec"
+'''
+        p = subprocess.run([bash, "-c", script], capture_output=True,
+                           text=True, timeout=30)
+        self.assertIn("TERM_CLEAN", p.stdout)
+        self.assertEqual(p.returncode, 0)
+
+    def test_exit_semantics_present_in_entrypoint(self):
+        src = open(self._EP).read()
+        self.assertIn('got_term', src)
+        self.assertIn('forcing nonzero exit', src)
+        self.assertIn('SIGTERM-initiated shutdown -> exiting 0', src)
 
     def test_unguarded_wait_n_skips_cleanup_demonstrates_bug(self):
         import subprocess

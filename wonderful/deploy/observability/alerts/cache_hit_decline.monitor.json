@@ -2,11 +2,19 @@
   "name": "[gemma-ttfs] Prefix cache-hit % declining (prewarm/routing regression)",
   "type": "query alert",
   "query": "sum(last_10m):sum:gemma_router.vllm_prefix_cache_hits.count{*}.as_count() / sum:gemma_router.vllm_prefix_cache_queries.count{*}.as_count() * 100 < 60",
-  "message": "Server-side prefix cache-hit percentage (vllm:prefix_cache_hits_total / vllm:prefix_cache_queries_total, aggregated across DP backends via the router's /metrics) fell below threshold over 10m.\n\n{{#is_warning}}WARNING: cache-hit avg < 80%.{{/is_warning}}\n{{#is_alert}}CRITICAL: cache-hit avg < 60%.{{/is_alert}}\n\nWhy server-side: Together strips usage.prompt_tokens_details (cached_tokens=None), so the client-side gemma.voice.cache_hit_pct signal is BLIND in production — the engine's own prefix-cache counters on the aggregated /metrics endpoint are the authoritative signal.\n\nWhy it matters: warm voice sessions should serve almost the entire shared system+tools prefix from cache. A decline means prompts are being recomputed -> higher TTFT/TTFS. Likely causes: prewarm regressed on a replica, session affinity churn (sticky sessions bouncing across backends -> check router_suffix_miss_moves_total / router_overrides_total), prefix-cache eviction under memory pressure, or a system-prompt/tools change that moved the shared prefix.\n\nThreshold rationale: the prewarm gate itself requires >=90% cached on the shared prefix before a replica joins the LB (PREWARM_MIN_CACHED_FRACTION=0.9); measured warm steady-state is 96-99% (per-backend, box + EU runs). Sustained <80% is a real regression, <60% means caching is largely broken. Per-backend breakdown: group by the `backend` tag.\n\n@slack-gemma-serving",
-  "tags": ["service:gemma-ttfs", "team:voice", "component:router-metrics", "signal:cache"],
+  "message": "Server-side prefix cache-hit percentage (vllm:prefix_cache_hits_total / vllm:prefix_cache_queries_total, aggregated across DP backends via the router's /metrics) fell below threshold over 10m.\n\n{{#is_warning}}WARNING: cache-hit avg < 80%.{{/is_warning}}\n{{#is_alert}}CRITICAL: cache-hit avg < 60%.{{/is_alert}}\n\nWhy server-side: Together strips usage.prompt_tokens_details (cached_tokens=None), so the client-side gemma.voice.cache_hit_pct signal is BLIND in production — the engine's own prefix-cache counters on the aggregated /metrics endpoint are the authoritative signal.\n\nWhy it matters: warm voice sessions should serve almost the entire shared system+tools prefix from cache. A decline means prompts are being recomputed -> higher TTFT/TTFS. Likely causes: prewarm regressed on a replica, session affinity churn (sticky sessions bouncing across backends -> check router_suffix_miss_moves_total / router_overrides_total), prefix-cache eviction under memory pressure, or a system-prompt/tools change that moved the shared prefix.\n\nThreshold rationale: the prewarm gate itself requires >=90% cached on the shared prefix before a replica joins the LB (PREWARM_MIN_CACHED_FRACTION=0.9); measured warm steady-state is 96-99% (per-backend, box + EU runs). Sustained <80% is a real regression, <60% means caching is largely broken. Per-backend breakdown: group by the `backend` tag.\n\n@slack-gemma-serving\n\nNAMING NOTE: metric names assume the Datadog OpenMetrics v2 check with namespace `gemma_router` and NO rename mapping — raw exposition names are kept (colons become underscores; `_total` counters submit as `.count`). Final names MUST be validated against one real ingestion round post-deploy (synthetic alert test) before trusting this monitor.",
+  "tags": [
+    "service:gemma-ttfs",
+    "team:voice",
+    "component:router-metrics",
+    "signal:cache"
+  ],
   "priority": 3,
   "options": {
-    "thresholds": { "critical": 60, "warning": 80 },
+    "thresholds": {
+      "critical": 60,
+      "warning": 80
+    },
     "notify_no_data": true,
     "no_data_timeframe": 30,
     "renotify_interval": 0,

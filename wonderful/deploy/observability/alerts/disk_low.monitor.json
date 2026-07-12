@@ -1,12 +1,20 @@
 {
   "name": "[gemma-ttfs] Router ephemeral disk low (cache/core/log leak)",
   "type": "query alert",
-  "query": "min(last_10m):avg:gemma_router.disk_free_bytes{*} by {host} / avg:gemma_router.disk_total_bytes{*} by {host} * 100 < 10",
-  "message": "Free space on a Gemma dp-router replica's writable/ephemeral path (router_disk_free_bytes / router_disk_total_bytes) fell below threshold over 10m.\n\n{{#is_warning}}WARNING: < 20% free.{{/is_warning}}\n{{#is_alert}}CRITICAL: < 10% free.{{/is_alert}}\n\nWhy it matters: Together DCI ephemeral disk is limited. A full disk breaks the prefix cache, log writes, and can wedge the engine. Likely growth sources: a segfault core dump (the entrypoint sets `ulimit -c 0` to prevent this — verify it took), torch.compile / inductor / triton compile caches under $HOME/.cache + /tmp, or accumulated /tmp scratch.\n\nRunbook: exec the container, `du -xhd1 / | sort -h | tail`, check /tmp, ~/.cache, and for `core*` files. If growth is unbounded, re-roll the replica and file a disk-hygiene bug.\n\n@slack-gemma-serving",
-  "tags": ["service:gemma-ttfs", "team:voice", "component:dp-router", "signal:disk"],
+  "query": "min(last_10m):avg:gemma_router.router_disk_free_bytes{*} by {host} / avg:gemma_router.router_disk_total_bytes{*} by {host} * 100 < 10",
+  "message": "Free space on a Gemma dp-router replica's writable/ephemeral path (router_disk_free_bytes / router_disk_total_bytes) fell below threshold over 10m.\n\n{{#is_warning}}WARNING: < 20% free.{{/is_warning}}\n{{#is_alert}}CRITICAL: < 10% free.{{/is_alert}}\n\nWhy it matters: Together DCI ephemeral disk is limited. A full disk breaks the prefix cache, log writes, and can wedge the engine. Likely growth sources: a segfault core dump (the entrypoint sets `ulimit -c 0` to prevent this — verify it took), torch.compile / inductor / triton compile caches under $HOME/.cache + /tmp, or accumulated /tmp scratch.\n\nRunbook: exec the container, `du -xhd1 / | sort -h | tail`, check /tmp, ~/.cache, and for `core*` files. If growth is unbounded, re-roll the replica and file a disk-hygiene bug.\n\n@slack-gemma-serving\n\nNAMING NOTE: metric names assume the Datadog OpenMetrics v2 check with namespace `gemma_router` and NO rename mapping — raw exposition names are kept (colons become underscores; `_total` counters submit as `.count`). Final names MUST be validated against one real ingestion round post-deploy (synthetic alert test) before trusting this monitor.",
+  "tags": [
+    "service:gemma-ttfs",
+    "team:voice",
+    "component:dp-router",
+    "signal:disk"
+  ],
   "priority": 2,
   "options": {
-    "thresholds": { "critical": 10, "warning": 20 },
+    "thresholds": {
+      "critical": 10,
+      "warning": 20
+    },
     "notify_no_data": true,
     "no_data_timeframe": 30,
     "renotify_interval": 60,

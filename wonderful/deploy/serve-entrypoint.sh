@@ -102,12 +102,14 @@ serve_args=(
 # WORKER_LOAD_TIMEOUT_S, and (c) SIGTERM from Together is forwarded for a clean
 # stop.
 pids=()
+got_term=0
 
 shutdown() {
   echo "[entrypoint] shutting down: signalling ${pids[*]}"
   kill -TERM "${pids[@]}" 2>/dev/null || true
 }
-trap shutdown TERM INT
+on_term() { got_term=1; shutdown; }
+trap on_term TERM INT
 
 for i in $(seq 0 $((GPU_COUNT - 1))); do
   wport=$((BACKEND_BASE_PORT + i))
@@ -128,6 +130,18 @@ pids+=($!)
 # shutdown/reap below. The if-wrapper keeps errexit from firing so the
 # cleanup path always runs.
 if wait -n "${pids[@]}"; then ec=0; else ec=$?; fi
+# Exit semantics: a child exiting CLEANLY (code 0) without PID 1 having
+# received SIGTERM is still an UNEXPECTED death (a worker/router should run
+# forever) -> exit nonzero so the platform restarts the container. A
+# platform-initiated SIGTERM shutdown exits 0 (expected, regardless of the
+# code `wait -n` observed while being interrupted by the trap).
+if [ "$got_term" -eq 1 ]; then
+  echo "[entrypoint] SIGTERM-initiated shutdown -> exiting 0"
+  ec=0
+elif [ "$ec" -eq 0 ]; then
+  echo "[entrypoint] child exited cleanly WITHOUT SIGTERM -> unexpected; forcing nonzero exit"
+  ec=1
+fi
 echo "[entrypoint] a child process exited (code $ec) -> tearing down container for restart"
 shutdown
 wait 2>/dev/null || true

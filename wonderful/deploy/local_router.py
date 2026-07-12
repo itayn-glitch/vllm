@@ -677,9 +677,16 @@ def _render_router_metrics() -> str:
 
 
 async def _scrape_metrics(client: ClientSession, b: str):
-    """Fetch one backend's /metrics text, or None on any failure/non-200."""
+    """Fetch one backend's /metrics text, or None on any failure/non-200.
+
+    Timeout is deliberately SHORT (3s): a hung (SIGSTOP/CUDA-wedged) backend
+    must cost at most 3s so the aggregated /metrics response still lands
+    inside the external scraper's window (Datadog default 10s; keep its
+    timeout > 5s) and the healthy backends' samples + backend_up=0 for the
+    hung one are not lost with the whole scrape.
+    """
     try:
-        async with client.get(b + "/metrics", timeout=ClientTimeout(total=10)) as r:
+        async with client.get(b + "/metrics", timeout=ClientTimeout(total=3)) as r:
             if r.status != 200:
                 return None
             return await r.text()
@@ -898,17 +905,21 @@ async def _start_prewarm(app: web.Application) -> None:
 
 
 def _authed(handler):
-    """Bearer-token gate for operational/introspection routes.
+    """Token gate for operational/introspection routes.
 
-    When METRICS_TOKEN is set, require `Authorization: Bearer <token>` and
+    When METRICS_TOKEN is set, require `X-Metrics-Token: <token>` (primary —
+    Together's public gateway consumes `Authorization: Bearer <together-key>`,
+    so an external scraper cannot reuse that header) OR
+    `Authorization: Bearer <token>` (fallback for direct/dev access);
     401 otherwise. /health (LB probes) and /v1/* (data plane, guarded by the
     platform's own auth) are deliberately NOT wrapped. When unset, behavior
-    stays open (dev/bench) — a loud boot WARNING flags the exposure.
+    stays open (dev only — production startup fails closed, see make_app).
     """
     async def wrapped(request: web.Request):
         if METRICS_TOKEN:
+            xtok = request.headers.get("X-Metrics-Token", "")
             auth = request.headers.get("Authorization", "")
-            if auth != f"Bearer {METRICS_TOKEN}":
+            if xtok != METRICS_TOKEN and auth != f"Bearer {METRICS_TOKEN}":
                 return web.json_response({"error": "unauthorized"}, status=401)
         return await handler(request)
     return wrapped
@@ -923,10 +934,21 @@ async def make_app() -> web.Application:
         auto_decompress=False,
     )
     if not METRICS_TOKEN:
+        if PREWARM_REQUIRED:
+            # Fail CLOSED in production (PREWARM_REQUIRED=1 is the prod marker):
+            # never ship an internet-facing replica with open ops endpoints.
+            log.error(
+                "METRICS_TOKEN unset while PREWARM_REQUIRED=1 (production mode) "
+                "-> refusing to start with UNAUTHENTICATED /metrics + "
+                "/router/stats. Set METRICS_TOKEN (secret env), or run dev "
+                "mode with PREWARM_REQUIRED=0.")
+            raise SystemExit(
+                "METRICS_TOKEN required when PREWARM_REQUIRED=1")
         log.warning(
-            "METRICS_TOKEN unset -> /metrics and /router/stats are UNAUTHENTICATED. "
-            "Set METRICS_TOKEN in production so operational endpoints require "
-            "'Authorization: Bearer <token>'.")
+            "METRICS_TOKEN unset -> /metrics and /router/stats are "
+            "UNAUTHENTICATED (dev mode). Set METRICS_TOKEN in production; "
+            "requests then need 'X-Metrics-Token: <token>' (or "
+            "'Authorization: Bearer <token>').")
     app.router.add_get("/health", health)
     app.router.add_get("/router/stats", _authed(stats))
     # Aggregated Prometheus endpoint: must precede the catch-all so /metrics is

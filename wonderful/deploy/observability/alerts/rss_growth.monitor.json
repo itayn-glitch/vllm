@@ -1,12 +1,20 @@
 {
   "name": "[gemma-ttfs] Container RSS growing (leak signature)",
   "type": "query alert",
-  "query": "change(avg(last_5m),last_30m):avg:gemma_router.container_rss_bytes{*} by {host} > 1073741824",
-  "message": "Container-wide RSS (sum of /proc VmRSS across router + engine processes, gauge `router_container_rss_bytes`) grew by more than the threshold over the last 30m.\n\n{{#is_warning}}WARNING: RSS +512MiB/30m sustained.{{/is_warning}}\n{{#is_alert}}CRITICAL: RSS +1GiB/30m sustained.{{/is_alert}}\n\nWhy a slope alert: the absolute gauge alone cannot distinguish a healthy warm plateau (~9.4GiB measured post-load in the 2026-07-12 soak) from a slow leak. The 12min churn soak observed a bounded session-map fill (+~30MiB) then FLAT — sustained growth beyond that envelope after warmup is a leak signature (session/fingerprint maps are LRU-capped at 100k, so suspect engine-side or aiohttp buffers).\n\nRunbook: correlate with `router_tracked_sessions` (capped 100k — if flat while RSS climbs, the leak is NOT the session map), `router_inflight` (wedged streams hold buffers), and vllm KV/block usage. A restart clears it; capture /proc/<pid>/smaps first if possible.\n\nNote: this watches host/container RSS only. Leaked KV blocks inside preallocated HBM are INVISIBLE here — that class is covered by the KV return-to-idle invariant check (see OPERATIONS.md).\n\n@slack-gemma-serving",
-  "tags": ["service:gemma-ttfs", "team:voice", "component:router-metrics", "signal:leak"],
+  "query": "change(avg(last_5m),last_30m):avg:gemma_router.router_container_rss_bytes{*} by {host} > 1073741824",
+  "message": "Container-wide RSS (sum of /proc VmRSS across router + engine processes, gauge `router_container_rss_bytes`) grew by more than the threshold over the last 30m.\n\n{{#is_warning}}WARNING: RSS +512MiB/30m sustained.{{/is_warning}}\n{{#is_alert}}CRITICAL: RSS +1GiB/30m sustained.{{/is_alert}}\n\nWhy a slope alert: the absolute gauge alone cannot distinguish a healthy warm plateau (~9.4GiB measured post-load in the 2026-07-12 soak) from a slow leak. The 12min churn soak observed a bounded session-map fill (+~30MiB) then FLAT — sustained growth beyond that envelope after warmup is a leak signature (session/fingerprint maps are LRU-capped at 100k, so suspect engine-side or aiohttp buffers).\n\nRunbook: correlate with `router_tracked_sessions` (capped 100k — if flat while RSS climbs, the leak is NOT the session map), `router_inflight` (wedged streams hold buffers), and vllm KV/block usage. A restart clears it; capture /proc/<pid>/smaps first if possible.\n\nNote: this watches host/container RSS only. Leaked KV blocks inside preallocated HBM are INVISIBLE here — that class is covered by the KV return-to-idle invariant check (see OPERATIONS.md).\n\n@slack-gemma-serving\n\nNAMING NOTE: metric names assume the Datadog OpenMetrics v2 check with namespace `gemma_router` and NO rename mapping — raw exposition names are kept (colons become underscores; `_total` counters submit as `.count`). Final names MUST be validated against one real ingestion round post-deploy (synthetic alert test) before trusting this monitor.",
+  "tags": [
+    "service:gemma-ttfs",
+    "team:voice",
+    "component:router-metrics",
+    "signal:leak"
+  ],
   "priority": 3,
   "options": {
-    "thresholds": { "critical": 1073741824, "warning": 536870912 },
+    "thresholds": {
+      "critical": 1073741824,
+      "warning": 536870912
+    },
     "notify_no_data": false,
     "renotify_interval": 0,
     "include_tags": true,
