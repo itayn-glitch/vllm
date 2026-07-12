@@ -432,8 +432,40 @@ class OpenAIServingChat(OpenAIServing):
 
         previous_texts = [""] * num_choices
 
+        # LAZY PARSER (v5.1 warm-TTFS fix): the gemma4 tool parser is an
+        # engine-based state machine stepped on EVERY streamed token via
+        # parse_delta(). Running it for plain non-tool chat added ~45ms of
+        # early-decode/TTFS tax for zero benefit (skip_special_tokens already
+        # strips control tokens from delta_text). Only engage the per-token
+        # parser when THIS request needs it: reasoning parsing (all requests
+        # when a reasoning parser is configured) or tool parsing (only when the
+        # request declares tools / a named|required tool choice).
+        _reasoning_engaged = (
+            self.parser_cls is not None
+            and self.parser_cls.reasoning_parser_cls is not None
+        )
+        _is_named_tc = (
+            request.tool_choice is not None
+            and type(request.tool_choice) is ChatCompletionNamedToolChoiceParam
+        )
+        _tool_engaged = (
+            self.parser_cls is not None
+            and self.parser_cls.tool_parser_cls is not None
+            and (
+                (
+                    self.enable_auto_tools
+                    and bool(request.tools)
+                    and request.tool_choice != "none"
+                )
+                or _is_named_tc
+                or request.tool_choice == "required"
+            )
+        )
+        parser_engaged = self.parser_cls is not None and (
+            _reasoning_engaged or _tool_engaged
+        )
         try:
-            if self.parser_cls is not None:
+            if parser_engaged:
                 if tokenizer is None:
                     raise ValueError(
                         "Tokenizer not available when `skip_tokenizer_init=True`"
