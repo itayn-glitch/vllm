@@ -266,12 +266,27 @@ class SimpleCPUOffloadWorker:
 
         return None, finished_recving or None
 
+    @property
+    def copy_thread_alive(self) -> bool:
+        """Health of the background DMA copy thread (finding #1 / metric M9)."""
+        return self._backend.is_alive()
+
     def build_connector_worker_meta(self) -> SimpleCPUOffloadWorkerMetadata | None:
-        """Return completed store events since the last call."""
-        if not self._completed_store_events:
+        """Return completed store events and any copy-thread failure signals."""
+        failed_store_events = self._backend.pop_failed_store_events()
+        # Drain (and ignore for routing) failed loads: their completion event is
+        # already reported via finished_recving so the request drains rather
+        # than hanging; the process-level disable prevents further loads.
+        self._backend.pop_failed_load_events()
+        offload_failed = not self._backend.is_alive()
+        if not self._completed_store_events and not failed_store_events and (
+            not offload_failed
+        ):
             return None
         meta = SimpleCPUOffloadWorkerMetadata(
             completed_store_events=self._completed_store_events,
+            offload_failed=offload_failed,
+            failed_store_events=failed_store_events,
         )
         self._completed_store_events = {}
         return meta

@@ -33,6 +33,16 @@ class DmaCopyBackend:
         self._queue: queue.SimpleQueue | None = None
         self._thread: threading.Thread | None = None
         self._shutdown: bool = False
+        # Health / fail-closed state (finding #1). Once a copy raises, the
+        # backend is marked dead: it stops attempting real DMAs but keeps
+        # draining the queue (recording a completion event for every enqueued
+        # transfer) so waiters never hang and refs never leak. Failed store
+        # events are surfaced so the scheduler releases their blocks WITHOUT
+        # caching (never make half/never-copied KV discoverable).
+        self._alive: bool = True
+        self._lock: threading.Lock = threading.Lock()
+        self._failed_store_events: set[int] = set()
+        self._failed_load_events: set[int] = set()
 
     def init(
         self,
@@ -65,8 +75,27 @@ class DmaCopyBackend:
             target=self._copy_loop,
             args=(self._queue, device, load_stream, store_stream),
             daemon=True,
+            name="kv-offload-copy",
         )
         self._thread.start()
+
+    def is_alive(self) -> bool:
+        """False once a copy has failed (offload should be disabled)."""
+        return self._alive
+
+    def pop_failed_store_events(self) -> set[int]:
+        """Drain store event indices whose DMA failed (route to non-caching
+        release on the scheduler side)."""
+        with self._lock:
+            failed = self._failed_store_events
+            self._failed_store_events = set()
+            return failed
+
+    def pop_failed_load_events(self) -> set[int]:
+        with self._lock:
+            failed = self._failed_load_events
+            self._failed_load_events = set()
+            return failed
 
     def launch_copy(
         self,
@@ -100,8 +129,16 @@ class DmaCopyBackend:
         if self._thread is not None:
             self._thread.join(timeout=5.0)
 
-    @staticmethod
+    def _mark_failed(self, is_store: bool, event_idx: int) -> None:
+        with self._lock:
+            self._alive = False
+            if is_store:
+                self._failed_store_events.add(event_idx)
+            else:
+                self._failed_load_events.add(event_idx)
+
     def _copy_loop(
+        self,
         q: queue.SimpleQueue,
         device: torch.device,
         load_stream: torch.cuda.Stream,
@@ -122,9 +159,27 @@ class DmaCopyBackend:
                 wait_event,
             ) = item
             stream = store_stream if is_store else load_stream
-            if wait_event is not None:
-                stream.wait_event(wait_event)
-            copy_blocks(src_blocks, dst_blocks, params)
+            # Fail-closed: attempt the real DMA only while healthy. On any
+            # error, mark dead and fall through to drain mode -- we STILL
+            # record a completion event for this (and every later) transfer so
+            # the worker's poll always drains and never leaks ref-pinned blocks
+            # or hangs a resume. Failed stores are tracked so the scheduler
+            # releases their blocks without caching un/half-copied KV.
+            try:
+                if self._alive:
+                    if wait_event is not None:
+                        stream.wait_event(wait_event)
+                    copy_blocks(src_blocks, dst_blocks, params)
+                else:
+                    self._mark_failed(is_store, event_idx)
+            except Exception:
+                logger.exception(
+                    "KV-offload DMA copy failed (is_store=%s, event=%d); "
+                    "disabling offload and draining to re-prefill.",
+                    is_store,
+                    event_idx,
+                )
+                self._mark_failed(is_store, event_idx)
             event = torch.Event()
             event.record(stream)
             events_list.append((event_idx, event))

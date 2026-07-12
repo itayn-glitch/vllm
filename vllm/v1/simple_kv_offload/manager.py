@@ -164,6 +164,12 @@ class SimpleCPUOffloadScheduler:
             self._target_free = 0
         self._store_event_to_blocks: dict[int, TransferMeta] = {}
         self._abandoned_store_event_to_blocks: dict[int, TransferMeta] = {}
+        # Fail-closed state (finding #1). Once a worker reports a copy-thread
+        # failure, offload is disabled process-wide (no new loads/stores) and
+        # the engine degrades to plain re-prefill. Store events whose DMA
+        # failed are released without caching (never expose un/half-copied KV).
+        self._disabled: bool = False
+        self._failed_store_events: set[int] = set()
         # Eager mode only
         self._reqs_to_store: dict[str, StoreRequestState] = {}
         self._store_event_to_reqs: dict[int, list[str]] = {}
@@ -246,6 +252,12 @@ class SimpleCPUOffloadScheduler:
         self, request: "Request", num_computed_tokens: int
     ) -> tuple[int | None, bool]:
         """Return (num_new_tokens, is_async) from consecutive CPU cache hits."""
+
+        # Fail-closed: once offload is disabled, never claim a CPU hit so the
+        # request re-prefills normally instead of awaiting a load that will
+        # never be issued.
+        if self._disabled:
+            return 0, False
 
         # Pins found CPU blocks so they survive LRU eviction until
         # update_state_after_alloc() consumes them. Any pin from an earlier
@@ -463,6 +475,8 @@ class SimpleCPUOffloadScheduler:
         self, scheduler_output: SchedulerOutput
     ) -> tuple[list[int], list[int], list[str]]:
         """Prepare store specs for the store event."""
+        if self._disabled:
+            return [], [], []
         if self._lazy_mode:
             return self._prepare_lazy_store_specs()
         else:
@@ -696,6 +710,16 @@ class SimpleCPUOffloadScheduler:
         meta = connector_output.kv_connector_worker_meta
         if not isinstance(meta, SimpleCPUOffloadWorkerMetadata):
             return
+        if meta.offload_failed and not self._disabled:
+            self._disabled = True
+            logger.error(
+                "KV-offload copy thread failed on a worker; disabling offload "
+                "process-wide and degrading to re-prefill. Restart the engine "
+                "to re-enable offload."
+            )
+        # Track failed stores so their completion routes to a non-caching
+        # release (never expose un/half-copied KV to the load path).
+        self._failed_store_events |= meta.failed_store_events
         for event_idx, count in meta.completed_store_events.items():
             total = self._store_event_pending_counts.get(event_idx, 0) + count
             if total >= self._expected_worker_count:
@@ -706,6 +730,8 @@ class SimpleCPUOffloadScheduler:
 
     def _process_store_event(self, event_idx: int) -> None:
         """Process a fully-completed store event."""
+        failed = event_idx in self._failed_store_events
+        self._failed_store_events.discard(event_idx)
         transfer = self._store_event_to_blocks.pop(event_idx, None)
         if transfer is None:
             transfer = self._abandoned_store_event_to_blocks.pop(event_idx, None)
@@ -716,6 +742,19 @@ class SimpleCPUOffloadScheduler:
 
         if not self._lazy_mode:
             self._in_flight_store_gpu_blocks.difference_update(transfer.gpu_block_ids)
+
+        if failed:
+            # DMA failed: release GPU+CPU refs but DO NOT cache (fail-closed).
+            self._release_transfer_refs(transfer)
+            if not self._lazy_mode:
+                for req_id in self._store_event_to_reqs.pop(event_idx, []):
+                    state = self._reqs_to_store.get(req_id)
+                    if state is None:
+                        continue
+                    state.store_events.discard(event_idx)
+                    if state.finished and not state.store_events:
+                        self._cleanup_store_request(req_id)
+            return
 
         self._process_store_completion(transfer.gpu_block_ids, transfer.cpu_block_ids)
         logger.debug(

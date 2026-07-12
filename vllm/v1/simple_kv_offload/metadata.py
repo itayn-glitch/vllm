@@ -49,6 +49,12 @@ class SimpleCPUOffloadWorkerMetadata(KVConnectorWorkerMetadata):
     """
 
     completed_store_events: dict[int, int]
+    # Fail-closed signalling (finding #1). ``offload_failed`` trips the
+    # scheduler's process-level disable; ``failed_store_events`` are store
+    # events whose DMA failed and whose blocks must be released WITHOUT being
+    # cached (un/half-copied KV must never become discoverable).
+    offload_failed: bool = False
+    failed_store_events: set[int] = field(default_factory=set)
 
     def aggregate(
         self, other: "KVConnectorWorkerMetadata"
@@ -57,4 +63,8 @@ class SimpleCPUOffloadWorkerMetadata(KVConnectorWorkerMetadata):
         merged = dict(self.completed_store_events)
         for k, v in other.completed_store_events.items():
             merged[k] = merged.get(k, 0) + v
-        return SimpleCPUOffloadWorkerMetadata(completed_store_events=merged)
+        return SimpleCPUOffloadWorkerMetadata(
+            completed_store_events=merged,
+            offload_failed=self.offload_failed or other.offload_failed,
+            failed_store_events=self.failed_store_events | other.failed_store_events,
+        )
