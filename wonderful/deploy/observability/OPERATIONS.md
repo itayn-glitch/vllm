@@ -71,6 +71,7 @@ scrape loss.
 | `router_prewarm_state{state}` | gauge | One-hot over `pending/running/done/skipped/failed/timeout`. |
 | `router_prewarm_failures_total` | counter | Terminal prewarm failed/timeout transitions since start. |
 | `router_backend_up{backend}` | gauge | 1 = backend `/metrics` scrape ok, 0 = failed. |
+| `router_stream_aborts_total{reason}` | counter | Mid-stream client HARD-aborts (headers already sent, upstream failed/stalled): the router closes the client connection without the terminating chunk so SDKs raise an error instead of accepting a truncated 200. `reason` in `upstream_timeout` (sock_read hit) / `upstream_error`. |
 
 Stickiness reading: **hits** = `sticky_hits`, **misses** = `suffix_miss_moves`,
 **rebinds** = `overrides`. A rising miss/rebind rate with a falling cache-hit %
@@ -118,12 +119,20 @@ measured baselines: warm TTFS box-side p50 ~105ms (c1) / ~158ms (c8); EU
 client-inclusive p50 ~287ms (c1) / ~381ms (c8) (network +73-100ms); external
 smoke non-200 rate 0/20; prewarm gate requires >=90% cached prefix.
 
+**All EIGHT monitors below ship with dp-router-v5.3** (none are follow-ups);
+the four from the observability pass plus four from the prod-readiness audit
+(`disk_low`, `backend_unresponsive`, `queue_saturation`, `rss_growth`).
+
 | Monitor | Fires when | Warn / Crit | One-line runbook |
 |---------|-----------|-------------|------------------|
 | `prewarm_failure` | `gemma_router.prewarm_failures.count` >= 1 in 5m | crit 1 | Replica out of LB (503) or serving cold-prefix — check `router_prewarm_state`, warmup file, re-roll. |
-| `non_200_rate` | non-200 / requests over 5m | warn 1% / crit 5% | Break down `router_errors_total` by kind/code; upstream => backend errors, proxy => backend unreachable (`router_backend_up`). |
+| `non_200_rate` | non-200 / requests over 5m | warn 1% / crit 5% | Break down `router_errors_total` by kind/code; upstream => backend errors, proxy => backend unreachable (`router_backend_up`). Mid-stream truncations show as `router_stream_aborts_total`. |
 | `cache_hit_decline` | server-side `vllm:prefix_cache_hits_total / vllm:prefix_cache_queries_total` (as `gemma_router.vllm_prefix_cache_{hits,queries}.count`) 10m ratio low | warn <80% / crit <60% | Prefix recompute — check prewarm, affinity churn (miss/rebind counters), KV eviction. **Server-side by design:** Together strips `usage.cached_tokens` (always None), so the client `gemma.voice.cache_hit_pct` gauge is blind in prod; the engine counters on the aggregated `/metrics` are authoritative. |
 | `ttfs_p95` | `p95:gemma.voice.ttfs_ms` 10m | warn 600ms / crit 900ms | Split TTFT vs TTFS; correlate cache-hit, prewarm_ready, saturation; re-roll a hot replica. |
+| `disk_low` | free/total ephemeral disk < 10% (10m) | crit 10% | Find the writer (`du` logs/core/tmp); `ulimit -c 0` is baked so cores shouldn't exist; re-roll if the layer filled. |
+| `backend_unresponsive` | `gemma_router.backend_up` < 1 over **2m** | crit | Hung engine = up-but-unscrapable — the ONLY catch for the SIGSTOP-class wedge (inflight climbs, errs stay 0). Kill/re-roll the replica. Window deliberately 2m, not 5m: realtime endpoint. |
+| `queue_saturation` | `vllm:num_requests_waiting` > 12 per backend (5m) | crit 12 | Sustained queue = over max_num_seqs headroom; add replicas (scale-out is THE lever; single-GPU tuning is closed). |
+| `rss_growth` | container RSS +512MiB/+1GiB over 30m (change alert) | warn 512MiB / crit 1GiB | Leak signature vs warm plateau; correlate tracked_sessions (LRU-capped) + inflight; NOTE HBM KV-block leaks are invisible here — use the KV return-to-idle check. |
 
 ### Importing
 
@@ -143,3 +152,23 @@ Datadog API shape so it round-trips through `terraform import datadog_monitor.x 
 
 > Notifier handles (`@slack-gemma-serving`, `@pagerduty-voice`) are placeholders —
 > point them at the real Gemma serving Slack channel / PagerDuty service before import.
+
+### Post-import validation (required)
+
+A local `router_backend_up=0` (or any metric visible on `/metrics`) does **NOT**
+validate Datadog ingestion or monitor evaluation. After the scrape config +
+monitor import, fire a synthetic end-to-end test: temporarily lower a threshold
+(or use Datadog's monitor "test notifications"), confirm the alert transitions
+and the Slack/PagerDuty notification arrives, then restore. Do this once per
+environment before trusting the alert set.
+
+### Leak-claims wording (honest scope)
+
+The 2026-07-12 audit soak was a **bounded** 12-minute churn: it showed router
+state capped (100k LRU) and container RSS flat after fill. That is *"no leak
+observed in the bounded router soak"* — NOT "leak-free". KV-allocator behavior
+is verified separately by the **KV return-to-idle invariant** (record
+`vllm:gpu_cache_usage_perc`/block usage at idle, run churn, drain to zero
+in-flight, verify usage returns to the idle baseline — leaked KV blocks inside
+preallocated HBM are invisible to RSS/nvidia-smi). Long-duration disk behavior
+is covered only by the `disk_low` monitor, not by soak evidence.

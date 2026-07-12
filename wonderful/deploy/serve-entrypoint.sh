@@ -123,9 +123,13 @@ python /usr/local/bin/local_router.py &
 pids+=($!)
 
 # Block until the FIRST child (any worker or the router) exits, then fail-fast.
-wait -n "${pids[@]}"
-ec=$?
+# NOTE: `wait -n` returns the dead child's (nonzero) exit code — under
+# `set -e` a bare `wait -n` would kill the script RIGHT HERE, skipping the
+# shutdown/reap below. The if-wrapper keeps errexit from firing so the
+# cleanup path always runs.
+if wait -n "${pids[@]}"; then ec=0; else ec=$?; fi
 echo "[entrypoint] a child process exited (code $ec) -> tearing down container for restart"
 shutdown
 wait 2>/dev/null || true
+echo "[entrypoint] all children reaped; exiting $ec"
 exit "$ec"

@@ -1,12 +1,19 @@
 {
   "name": "[gemma-ttfs] Router backend unresponsive/hung (up but not scrapable)",
   "type": "query alert",
-  "query": "max(last_5m):avg:gemma_router.backend_up{*} by {host,backend} < 1",
-  "message": "A Gemma dp-router backend reported router_backend_up=0 for 5m while the router process itself keeps serving /metrics.\n\nWhy it matters: router_backend_up=0 means the router could not scrape that engine's /metrics within the timeout. Combined with the container still running, this is the signature of a HUNG engine (CUDA-graph / kernel deadlock, SIGSTOP) that the process-liveness check alone would miss — the router's proxied requests to that backend will now hit the sock_read timeout (PROXY_SOCK_READ_TIMEOUT_S) and 502.\n\nRunbook: check /router/stats inflight for the stuck backend; `docker exec` and inspect the worker (py-spy dump / GPU util pinned at 100% with no progress = hung, 0% = idle-dead). The entrypoint fail-fast tears the container down if the worker PROCESS exits, but a hung-but-alive process needs this signal. Re-roll the replica.\n\n@slack-gemma-serving @pagerduty-voice",
-  "tags": ["service:gemma-ttfs", "team:voice", "component:dp-router", "signal:hang"],
+  "query": "max(last_2m):avg:gemma_router.backend_up{*} by {host,backend} < 1",
+  "message": "A Gemma dp-router backend reported router_backend_up=0 for 5m while the router process itself keeps serving /metrics.\n\nWhy it matters: router_backend_up=0 means the router could not scrape that engine's /metrics within the timeout. Combined with the container still running, this is the signature of a HUNG engine (CUDA-graph / kernel deadlock, SIGSTOP) that the process-liveness check alone would miss — the router's proxied requests to that backend will now hit the sock_read timeout (PROXY_SOCK_READ_TIMEOUT_S) and 502.\n\nRunbook: check /router/stats inflight for the stuck backend; `docker exec` and inspect the worker (py-spy dump / GPU util pinned at 100% with no progress = hung, 0% = idle-dead). The entrypoint fail-fast tears the container down if the worker PROCESS exits, but a hung-but-alive process needs this signal. Re-roll the replica.\n\n@slack-gemma-serving @pagerduty-voice\n\nEval window is 2m (was 5m): a realtime voice endpoint cannot serve a wedged backend for 5 minutes; 2m balances scrape cadence (15-30s) against flap noise.",
+  "tags": [
+    "service:gemma-ttfs",
+    "team:voice",
+    "component:dp-router",
+    "signal:hang"
+  ],
   "priority": 2,
   "options": {
-    "thresholds": { "critical": 1 },
+    "thresholds": {
+      "critical": 1
+    },
     "notify_no_data": false,
     "renotify_interval": 30,
     "include_tags": true,

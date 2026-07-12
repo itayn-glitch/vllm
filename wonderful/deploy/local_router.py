@@ -134,6 +134,10 @@ _rr = 0
 # observability counters (exposed on /metrics + /router/stats)
 error_counts: "dict[tuple, int]" = {}   # (kind, code) -> count; kind in {upstream, proxy}
 prewarm_failures = 0                     # terminal prewarm failed/timeout transitions
+# Mid-stream aborts (headers already sent, upstream failed mid-body): the client
+# connection is HARD-CLOSED without the terminating chunk so SDKs surface an
+# ERROR, never a truncated-but-"successful" 200. reason -> count.
+stream_abort_counts: "dict[str, int]" = {}
 
 # Prometheus text exposition content type (version 0.0.4).
 PROM_CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
@@ -145,6 +149,10 @@ _FAMILY_SUFFIXES = ("_bucket", "_sum", "_count", "_created", "_total", "_gcount"
 def _bump_error(kind: str, code) -> None:
     k = (kind, str(code))
     error_counts[k] = error_counts.get(k, 0) + 1
+
+
+def _bump_stream_abort(reason: str) -> None:
+    stream_abort_counts[reason] = stream_abort_counts.get(reason, 0) + 1
 
 
 class PrewarmGate:
@@ -406,11 +414,21 @@ async def proxy(request: web.Request) -> web.StreamResponse:
         log.error("proxy error to backend %d %s: %r", idx, url, e)
         if prepared:
             # Headers already flushed to the client (mid-stream backend stall /
-            # sock_read timeout / RST): we cannot switch to a 502 body, so end
-            # the truncated stream cleanly. The failure is still counted in
-            # router_errors_total{kind="proxy"} so it stays visible.
+            # sock_read timeout / RST): we cannot switch to a 502 body, and we
+            # must NOT end the truncated stream cleanly — a clean EOF would make
+            # SDKs treat a half response / truncated tool-call JSON as SUCCESS.
+            # Hard-abort the client connection WITHOUT the terminating chunk
+            # (chunked encoding => clients raise incomplete-read/peer-closed).
+            reason = ("upstream_timeout"
+                      if isinstance(e, (asyncio.TimeoutError, TimeoutError))
+                      else "upstream_error")
+            _bump_stream_abort(reason)
+            log.error("aborting client connection mid-stream (reason=%s, backend %d)",
+                      reason, idx)
             try:
-                await resp.write_eof()
+                resp.force_close()
+                if request.transport is not None:
+                    request.transport.abort()
             except Exception:  # noqa: BLE001
                 pass
             return resp
@@ -595,6 +613,15 @@ def _render_router_metrics() -> str:
             L.append(f'router_errors_total{{kind="{kind}",code="{code}"}} {v}')
     else:
         L.append('router_errors_total{kind="none",code="0"} 0')
+
+    L.append("# HELP router_stream_aborts_total Mid-stream client aborts "
+             "(headers sent, upstream failed; connection hard-closed) by reason.")
+    L.append("# TYPE router_stream_aborts_total counter")
+    if stream_abort_counts:
+        for reason, v in sorted(stream_abort_counts.items()):
+            L.append(f'router_stream_aborts_total{{reason="{reason}"}} {v}')
+    else:
+        L.append('router_stream_aborts_total{reason="none"} 0')
 
     L.append("# HELP router_sticky_hits_total Sticky sessions kept on backend (suffix extends).")
     L.append("# TYPE router_sticky_hits_total counter")

@@ -65,6 +65,7 @@ class RouterTestBase(unittest.TestCase):
         router.SUFFIX_AWARE = True
         router.MAX_SESSIONS = 100_000
         router.error_counts = {}
+        router.stream_abort_counts = {}
         router.prewarm_failures = 0
         router.prewarm = router.PrewarmGate()
 
@@ -746,6 +747,7 @@ class _FakeStreamResponse:
         self.headers = {}
         self.prepared = False
         self.eof = False
+        self.force_closed = False
         self.written = []
 
     async def prepare(self, req):
@@ -756,6 +758,17 @@ class _FakeStreamResponse:
 
     async def write_eof(self):
         self.eof = True
+
+    def force_close(self):
+        self.force_closed = True
+
+
+class _FakeTransport:
+    def __init__(self):
+        self.aborted = False
+
+    def abort(self):
+        self.aborted = True
 
 
 class _FakeUp:
@@ -812,6 +825,7 @@ class _ProxyReq:
         self.rel_url = type("U", (), {"path": "/v1/chat/completions",
                                       "path_qs": "/v1/chat/completions"})()
         self.app = {"client": client}
+        self.transport = _FakeTransport()
         self._body = body
 
     async def read(self):
@@ -831,7 +845,10 @@ class TestProxyResilience(RouterTestBase):
     def tearDown(self):
         router.web.StreamResponse = self._orig_sr
 
-    def test_midstream_stall_ends_stream_counts_error_frees_slot(self):
+    def test_midstream_stall_hard_aborts_counts_error_frees_slot(self):
+        # sock_read timeout after 200: the client connection must be HARD
+        # ABORTED (no clean EOF / no terminating chunk) so SDKs raise an
+        # error instead of treating the truncated body as success.
         up = _FakeUp(status=200, headers={"content-type": "text/event-stream"},
                      chunks=[b"chunk1"], exc=asyncio.TimeoutError())
         client = _FakeReqClient(up=up)
@@ -839,10 +856,32 @@ class TestProxyResilience(RouterTestBase):
         resp = asyncio.run(router.proxy(req))
         self.assertIsInstance(resp, _FakeStreamResponse)
         self.assertTrue(resp.prepared)
-        self.assertTrue(resp.eof)                       # truncated cleanly
+        self.assertFalse(resp.eof)                      # NEVER a clean EOF
+        self.assertTrue(resp.force_closed)
+        self.assertTrue(req.transport.aborted)          # TCP hard-close (RST)
         self.assertEqual(resp.written, [b"chunk1"])
         self.assertEqual(router.error_counts.get(("proxy", "502")), 1)
+        self.assertEqual(
+            router.stream_abort_counts.get("upstream_timeout"), 1)
         self.assertEqual(router.inflight, [0, 0])       # slot freed
+
+    def test_midstream_nontimeout_abort_reason_upstream_error(self):
+        up = _FakeUp(status=200, chunks=[b"c"], exc=ConnectionError("RST"))
+        client = _FakeReqClient(up=up)
+        req = _ProxyReq(client, headers={"x-session-id": "S"})
+        resp = asyncio.run(router.proxy(req))
+        self.assertFalse(resp.eof)
+        self.assertTrue(req.transport.aborted)
+        self.assertEqual(router.stream_abort_counts.get("upstream_error"), 1)
+
+    def test_stream_aborts_counter_rendered_in_metrics(self):
+        router.stream_abort_counts = {"upstream_timeout": 2}
+        text = router._render_router_metrics()
+        self.assertIn(
+            'router_stream_aborts_total{reason="upstream_timeout"} 2', text)
+        router.stream_abort_counts = {}
+        self.assertIn('router_stream_aborts_total{reason="none"} 0',
+                      router._render_router_metrics())
 
     def test_prestream_failure_returns_502_frees_slot(self):
         client = _FakeReqClient(aenter_exc=RuntimeError("connect refused"))
@@ -871,6 +910,149 @@ class TestProxyResilience(RouterTestBase):
         to = asyncio.run(_mk())
         self.assertEqual(to.sock_read, router.PROXY_SOCK_READ_TIMEOUT_S)
         self.assertEqual(to.sock_connect, 10)
+
+
+class TestMidStreamAbortRealHTTP(RouterTestBase):
+    """Real-socket proof that a mid-stream upstream timeout is CLIENT-VISIBLE
+    as an error (aborted chunked stream), never a truncated 200 success."""
+
+    def test_midstream_timeout_is_client_visible_error_real_http(self):
+        # END-TO-END over real sockets: a mock backend sends 200 + one SSE
+        # chunk then stalls past sock_read; a real aiohttp client reading
+        # through the real router app MUST get an exception, not short-success.
+        async def run():
+            from aiohttp import web as aweb, ClientSession, ClientTimeout
+            from aiohttp.test_utils import TestServer
+
+            async def stall(request):
+                r = aweb.StreamResponse(status=200)
+                r.headers["content-type"] = "text/event-stream"
+                await r.prepare(request)
+                await r.write(b"data: first\n\n")
+                await asyncio.sleep(30)          # > sock_read below
+                return r
+
+            backend_app = aweb.Application()
+            backend_app.router.add_post("/v1/chat/completions", stall)
+            backend = TestServer(backend_app)
+            await backend.start_server()
+
+            router.BACKENDS = [f"http://127.0.0.1:{backend.port}"] * 2
+            router_app = aweb.Application()
+            router_app.router.add_post("/v1/chat/completions", router.proxy)
+            router_app["client"] = ClientSession(
+                timeout=ClientTimeout(total=None, sock_connect=5,
+                                      sock_read=0.3))
+            rsrv = TestServer(router_app)
+            await rsrv.start_server()
+            try:
+                async with ClientSession() as c:
+                    async with c.post(
+                            f"http://127.0.0.1:{rsrv.port}/v1/chat/completions",
+                            json={"messages": [{"role": "user",
+                                                "content": "hi"}]},
+                            headers={"x-session-id": "S"}) as r:
+                        assert r.status == 200      # headers were sent
+                        got_error = False
+                        try:
+                            while True:
+                                chunk = await r.content.read(65536)
+                                if not chunk:       # clean EOF = the bug
+                                    break
+                        except Exception:           # noqa: BLE001
+                            got_error = True
+                        return got_error
+            finally:
+                await router_app["client"].close()
+                await rsrv.close()
+                await backend.close()
+
+        self.assertTrue(asyncio.run(run()),
+                        "client saw clean EOF (short success) instead of an "
+                        "error on mid-stream upstream timeout")
+        self.assertEqual(router.stream_abort_counts.get("upstream_timeout"), 1)
+
+
+class TestEntrypointSupervision(unittest.TestCase):
+    """serve-entrypoint.sh runs under `set -e`; a bare `wait -n` on a crashed
+    child exits the script BEFORE shutdown/reap. Prove the guard exists and
+    that the guarded construct actually runs the cleanup path."""
+
+    _EP = os.path.join(_HERE, "serve-entrypoint.sh")
+
+    @staticmethod
+    def _modern_bash():
+        """bash >= 4.3 (`wait -n`); macOS system bash is 3.2."""
+        import shutil as _sh
+        import subprocess as _sp
+        for cand in ("/opt/homebrew/bin/bash", "/usr/local/bin/bash",
+                     _sh.which("bash")):
+            if not cand or not os.path.exists(cand):
+                continue
+            v = _sp.run([cand, "-c", 'echo "${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}"'],
+                        capture_output=True, text=True).stdout.strip()
+            try:
+                major, minor = (int(x) for x in v.split(".")[:2])
+            except ValueError:
+                continue
+            if (major, minor) >= (4, 3):
+                return cand
+        return None
+
+    def test_wait_n_is_errexit_guarded_in_entrypoint(self):
+        src = open(self._EP).read()
+        self.assertIn('if wait -n "${pids[@]}"; then ec=0; else ec=$?; fi', src)
+        self.assertNotRegex(src, r'^\s*wait -n "\$\{pids\[@\]\}"\s*$',
+                            "bare wait -n under set -e skips cleanup")
+
+    def test_guarded_supervision_runs_cleanup_under_errexit(self):
+        import subprocess
+        bash = self._modern_bash()
+        if not bash:
+            self.skipTest("needs bash >= 4.3 (wait -n); container bash is modern")
+        script = r'''
+set -euo pipefail
+pids=()
+shutdown() { echo "CLEANUP_RAN: signalling ${pids[*]}"; kill -TERM "${pids[@]}" 2>/dev/null || true; }
+trap shutdown TERM INT
+sleep 60 & pids+=($!)
+sleep 60 & pids+=($!)
+( sleep 0.2; kill -9 "${pids[0]}" ) &
+if wait -n "${pids[@]}"; then ec=0; else ec=$?; fi
+echo "SUPERVISOR_SAW_EXIT code=$ec"
+shutdown
+wait 2>/dev/null || true
+# prove zero unreaped children of THIS shell remain
+leftover=$(pgrep -P $$ | wc -l | tr -d ' ')
+echo "LEFTOVER_CHILDREN=$leftover"
+echo "ALL_REAPED_EXIT=$ec"
+exit "$ec"
+'''
+        p = subprocess.run([bash, "-c", script], capture_output=True,
+                           text=True, timeout=30)
+        self.assertIn("SUPERVISOR_SAW_EXIT code=137", p.stdout)
+        self.assertIn("CLEANUP_RAN", p.stdout)
+        self.assertIn("LEFTOVER_CHILDREN=0", p.stdout)
+        self.assertEqual(p.returncode, 137)
+
+    def test_unguarded_wait_n_skips_cleanup_demonstrates_bug(self):
+        import subprocess
+        bash = self._modern_bash()
+        if not bash:
+            self.skipTest("needs bash >= 4.3 (wait -n); container bash is modern")
+        script = r'''
+set -euo pipefail
+pids=()
+sleep 60 & pids+=($!)
+( sleep 0.2; kill -9 "${pids[0]}" ) &
+wait -n "${pids[@]}"
+ec=$?
+echo "CLEANUP_RAN"
+'''
+        p = subprocess.run([bash, "-c", script], capture_output=True,
+                           text=True, timeout=30)
+        self.assertNotIn("CLEANUP_RAN", p.stdout)   # errexit killed the script
+        self.assertEqual(p.returncode, 137)
 
 
 class TestLeakGauges(RouterTestBase):

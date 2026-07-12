@@ -27,7 +27,7 @@ warmup). Results JSONL at `s3://gemma-ttfs-code-staging-947073313802/results/pro
   KV/prefill work, not this router audit). Safe concurrency ceiling for the router layer
   is well above c60/replica; the binding limit under real prompt sizes is prefill/KV, so
   scale by **replicas**, alert on queue depth (new `queue_saturation` monitor).
-- **Leak — memory: NO LEAK.** ~12-min session-churn soak (brand-new session id every
+- **Leak — memory: no leak observed in the bounded (~12-min) router soak; router state capped.** ~12-min session-churn soak (brand-new session id every
   request, `tracked_sessions` driven to **98,504** ≈ the 100k cap): whole-container RSS grew
   **9.354 → 9.383 GiB (~5.2 MB/min) then went FLAT** (9.382/9.383/9.382/9.383) as the map
   approached the cap — a bounded fill, not a runaway. Prefix-cache hit-rate held **96.2%**;
@@ -85,7 +85,7 @@ Client-disconnect handling: an aborted SSE (`r.close()` mid-stream) surfaces to 
 swallowed) so aiohttp aborts the upstream and the `finally` decrements `inflight` — confirmed by
 0-error aborts on box and by unit test `test_cancelled_error_propagates_and_frees_slot`.
 
-## Soak (axis 2 + 4) — NO LEAK
+## Soak (axis 2 + 4) — no leak observed in the bounded soak
 
 Session-churn soak, ~12 min, concurrency 8, a **brand-new** `x-session-id` per request
 (worst case for the router map). Container mem via host `docker stats` every ~20s
@@ -102,7 +102,7 @@ Slope in the fill phase ~5.2 MB/min, **decelerating to flat** as `tracked_sessio
 warmup, then it plateaus. No sustained upward creep, no error growth, KV/prefix-cache hit-rate
 stable at ~96% (evictions working — axis 4 clean, no cache creep). Independent confirmation that
 engine memory is reclaimed: **kill-9 of one backend dropped container mem 9.38 → 2.44 GiB**.
-Verdict: **no leak**; the sticky-map "unbounded" hypothesis is refuted (Finding #7).
+Verdict: **no leak observed in this bounded soak**; the sticky-map "unbounded" hypothesis is refuted (Finding #7). Scope caveat: KV-allocator health and long-duration disk behavior are NOT covered by this soak — the KV allocator is verified only by the return-to-idle invariant (idle KV/block usage -> churn -> drain -> back to the idle baseline; HBM block leaks are invisible to RSS/nvidia-smi), and disk by the disk_low monitor.
 
 ## Crash/restart — kill-9 (axis 5) — box evidence
 
