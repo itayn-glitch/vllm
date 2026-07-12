@@ -129,7 +129,8 @@ cold/tools clean): the p50/p95/c1 sub-conditions nominally pass, but the win is 
 total regresses ⇒ **PROMOTE-CANDIDATE NOT justified.** A 3–4 seed re-run could tighten this, but the total-latency
 regression + prior static-ladder evidence make a real TTFS win unlikely.
 
-Tool P0: verified on a fresh adapt arm (`0:4,8:3`) with the corrected positional toolstress — see below.
+**Tool P0 (adapt arm `0:4,8:3`, c8, 60 req): CLEAN** — 60/60 200s, **12/12 tool requests streamed tool_call
+deltas**, 0 errors, tool-TTFT p50 173 ms. Adaptive-K does not disturb the tool-call path (independent of draft depth).
 
 ## Honest caveats
 - Single-engine profile = 1 seed, 60 req/cell — good for the K-ordering + mechanism, noisy at ±15 ms for
