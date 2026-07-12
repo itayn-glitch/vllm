@@ -826,6 +826,60 @@ class TritonAttentionImpl(AttentionImpl):
             if grouped_hit:
                 return output
 
+        # FA4 (CuTeDSL SM90) bf16 Arm-A for SWA-layer cold prefill (large q), gated
+        # (default off). Small-q decode/verify falls through to the promoted Triton
+        # two-regime kernel below. The kernel is bf16-only and its fast path is the
+        # contiguous/varlen bf16 layout, so the fp8 paged K/V window is dequant-
+        # gathered to bf16 and Q is dequantized to bf16 (mirrors flash-global's
+        # fp8-Q dequant). Runs eager — prefill is not CUDA-graph captured.
+        if (
+            envs.VLLM_WONDERFUL_FA4_SWA_PREFILL
+            and self.attn_type == AttentionType.DECODER
+            and self.sliding_window != (-1, -1)
+            and key_cache.shape[-1] == 256
+            and max_seqlen_q >= envs.VLLM_WONDERFUL_FA4_SWA_PREFILL_MIN_Q
+            and attn_metadata.causal is True
+            and key_cache.dtype == self.fp8_dtype
+            and self._kv_quant_mode == KVQuantMode.FP8_PER_TENSOR
+            and not self._is_per_token_head_quant
+        ):
+            from vllm.v1.attention.ops.fa4_swa_prefill import (
+                fa4_swa_prefill_attention,
+            )
+            self._fa4_swa_fire_count = (
+                getattr(self, "_fa4_swa_fire_count", 0) + 1
+            )
+            if self._fa4_swa_fire_count % 100 == 1:
+                logger.info(
+                    "FA4_SWA_PREFILL fired count=%d max_seqlen_q=%d "
+                    "max_seqlen_k=%d",
+                    self._fa4_swa_fire_count, max_seqlen_q, max_seqlen_k,
+                )
+            _q = query[:num_actual_tokens]
+            fa4_swa_prefill_attention(
+                query=_q,
+                key_cache=key_cache,
+                value_cache=value_cache,
+                out=output[:num_actual_tokens],
+                cu_seqlens_q=cu_seqlens_q,
+                seqused_k=seqused_k,
+                max_seqlen_q=max_seqlen_q,
+                max_seqlen_k=max_seqlen_k,
+                block_table=block_table,
+                q_scale=(
+                    layer._q_scale_float
+                    if _q.dtype == self.fp8_dtype
+                    else None
+                ),
+                k_scale=layer._k_scale_float,
+                v_scale=layer._v_scale_float,
+                softmax_scale=self.scale,
+                window_left=self.sliding_window[0],
+                softcap=self.logits_soft_cap or 0.0,
+                sinks=self.sinks,
+            )
+            return output
+
         if self.use_gemma4_sliding_prefill_specialization:
             q_view = query[:num_actual_tokens]
             out_view = output[:num_actual_tokens]

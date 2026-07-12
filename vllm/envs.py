@@ -103,6 +103,8 @@ if TYPE_CHECKING:
     VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D: bool = False
     VLLM_WONDERFUL_FLASH_GLOBAL: bool = True
     VLLM_WONDERFUL_FLASH_GLOBAL_MIN_Q: int = 32
+    VLLM_WONDERFUL_FA4_SWA_PREFILL: bool = False
+    VLLM_WONDERFUL_FA4_SWA_PREFILL_MIN_Q: int = 32
     VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D_ROWS: int = 0
     VLLM_GPU_SYNC_CHECK: Literal["warn", "error"] | None = None
     MAX_JOBS: str | None = None
@@ -656,6 +658,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_WONDERFUL_FLASH_GLOBAL_MIN_Q": lambda: int(
         os.getenv("VLLM_WONDERFUL_FLASH_GLOBAL_MIN_Q", "32")
+    ),
+    # FA4 (CuTeDSL SM90) bf16 Arm-A kernel for the SWA-layer cold-prefill path.
+    # Default OFF; images A/B it. When on, large-q SWA prefill dequant-gathers the
+    # fp8 paged K/V window into bf16 scratch and routes to FA4; small-q decode/verify
+    # stays on the promoted Triton path.
+    "VLLM_WONDERFUL_FA4_SWA_PREFILL": lambda: bool(
+        int(os.getenv("VLLM_WONDERFUL_FA4_SWA_PREFILL", "0"))
+    ),
+    "VLLM_WONDERFUL_FA4_SWA_PREFILL_MIN_Q": lambda: int(
+        os.getenv("VLLM_WONDERFUL_FA4_SWA_PREFILL_MIN_Q", "32")
     ),
     "VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D_ROWS": lambda: int(
         os.getenv("VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D_ROWS", "0")
