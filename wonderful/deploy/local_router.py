@@ -56,7 +56,13 @@ Prewarm-gated readiness (P1 fix, 2026-07-11):
                     gate is ready (done/skipped; failed/timeout only when not
                     required or PREWARM_ALLOW_DEGRADED=1); else 503.
 /router/stats    -> per-backend inflight + assigned-session counts + overrides
-                    + suffix-aware decision counters + prewarm state.
+                    + suffix-aware decision counters + prewarm state + errors.
+/metrics         -> aggregated Prometheus: every backend's /metrics relabeled
+                    with backend="<idx>" (NOT summed -- pure relabel, histogram
+                    buckets stay per-backend) PLUS router-native counters
+                    (requests, errors by kind/status, inflight, stickiness
+                    hits/misses/rebinds, prewarm state + failures). Replaces the
+                    old single-backend passthrough (x-router-backend: 0).
 
 SSE responses are streamed through chunk-by-chunk, no buffering (voice TTFS).
 Every proxied response carries `x-router-backend: <idx>` for debuggability.
@@ -115,6 +121,20 @@ sticky_hits = 0
 suffix_miss_moves = 0
 new_sessions = 0
 _rr = 0
+# observability counters (exposed on /metrics + /router/stats)
+error_counts: "dict[tuple, int]" = {}   # (kind, code) -> count; kind in {upstream, proxy}
+prewarm_failures = 0                     # terminal prewarm failed/timeout transitions
+
+# Prometheus text exposition content type (version 0.0.4).
+PROM_CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
+# histogram/summary/counter sample suffixes whose family is the stripped base
+# (used only to attach samples to the right HELP/TYPE family when aggregating).
+_FAMILY_SUFFIXES = ("_bucket", "_sum", "_count", "_created", "_total", "_gcount", "_gsum")
+
+
+def _bump_error(kind: str, code) -> None:
+    k = (kind, str(code))
+    error_counts[k] = error_counts.get(k, 0) + 1
 
 
 class PrewarmGate:
@@ -166,9 +186,13 @@ class PrewarmGate:
         self._terminal("skipped", detail)
 
     def mark_failed(self, detail):
+        global prewarm_failures
+        prewarm_failures += 1
         self._terminal("failed", detail)
 
     def mark_timeout(self, detail=""):
+        global prewarm_failures
+        prewarm_failures += 1
         self._terminal("timeout", detail or f"exceeded PREWARM_TIMEOUT_S={PREWARM_TIMEOUT_S}s")
 
     @property
@@ -350,6 +374,8 @@ async def proxy(request: web.Request) -> web.StreamResponse:
     total_reqs[idx] += 1
     try:
         async with client.request(request.method, url, data=body, headers=fwd) as up:
+            if up.status >= 400:
+                _bump_error("upstream", up.status)
             resp = web.StreamResponse(status=up.status)
             for k, v in up.headers.items():
                 if k.lower() not in HOP_HEADERS:
@@ -363,6 +389,7 @@ async def proxy(request: web.Request) -> web.StreamResponse:
     except (asyncio.CancelledError, ConnectionResetError):
         raise
     except Exception as e:  # noqa: BLE001
+        _bump_error("proxy", 502)
         log.error("proxy error to backend %d %s: %r", idx, url, e)
         return web.json_response({"error": f"router: backend {idx} failed: {e!r}"}, status=502)
     finally:
@@ -390,6 +417,178 @@ async def health(request: web.Request) -> web.Response:
     return web.Response(text="OK")
 
 
+def _sample_name(line: str) -> str:
+    """Metric name of a Prometheus sample line (`name{...} v` or `name v`)."""
+    lb = line.find("{")
+    sp = line.find(" ")
+    if lb != -1 and (sp == -1 or lb < sp):
+        return line[:lb]
+    return line[:sp] if sp != -1 else line
+
+
+def _relabel_line(line: str, backend_idx: int) -> str:
+    """Inject ``backend="<idx>"`` as the FIRST label of a Prometheus sample.
+
+    Relabels only -- values are never merged or summed across backends, so
+    histogram buckets stay per-backend and correct.
+    """
+    label = f'backend="{backend_idx}"'
+    lb = line.find("{")
+    sp = line.find(" ")
+    if lb != -1 and (sp == -1 or lb < sp):
+        name = line[:lb]
+        inner, _, value = line[lb + 1:].partition("}")
+        inner = inner.strip()
+        body = f"{label},{inner}" if inner else label
+        return f"{name}{{{body}}}{value}"
+    name, _, value = line.partition(" ")
+    return f'{name}{{{label}}} {value}'
+
+
+def _aggregate_backend_metrics(backend_texts) -> str:
+    """Merge per-backend Prometheus texts, relabeling every sample by backend.
+
+    Args:
+        backend_texts: iterable of ``(backend_idx, text_or_None)``. A ``None``
+            text (scrape failure) contributes no samples.
+
+    Returns:
+        Prometheus exposition text. HELP/TYPE lines are emitted once per family
+        (identical across replicas); samples are grouped under their family and
+        carry a ``backend`` label. Nothing is summed -- pure relabel.
+    """
+    help_lines: "OrderedDict[str, str]" = OrderedDict()
+    type_lines: "OrderedDict[str, str]" = OrderedDict()
+    samples: "OrderedDict[str, list]" = OrderedDict()
+
+    def _touch(family: str) -> None:
+        if family not in samples:
+            samples[family] = []
+
+    def _family_of(name: str) -> str:
+        if name in type_lines or name in help_lines:
+            return name
+        for suf in _FAMILY_SUFFIXES:
+            if name.endswith(suf):
+                base = name[: -len(suf)]
+                if base in type_lines or base in help_lines:
+                    return base
+        return name
+
+    for idx, text in backend_texts:
+        if not text:
+            continue
+        for raw in text.splitlines():
+            line = raw.rstrip()
+            if not line:
+                continue
+            if line.startswith("#"):
+                parts = line.split(None, 3)
+                if len(parts) >= 3 and parts[1] in ("HELP", "TYPE"):
+                    fam = parts[2]
+                    _touch(fam)
+                    if parts[1] == "HELP":
+                        help_lines.setdefault(fam, line)
+                    else:
+                        type_lines.setdefault(fam, line)
+                continue
+            fam = _family_of(_sample_name(line))
+            _touch(fam)
+            samples[fam].append(_relabel_line(line, idx))
+
+    out = []
+    for fam in samples:
+        if fam in help_lines:
+            out.append(help_lines[fam])
+        if fam in type_lines:
+            out.append(type_lines[fam])
+        out.extend(samples[fam])
+    return "\n".join(out)
+
+
+def _render_router_metrics() -> str:
+    """Router-native Prometheus counters/gauges (no backend scrape needed)."""
+    L = []
+    L.append("# HELP router_up Router process is serving (always 1).")
+    L.append("# TYPE router_up gauge")
+    L.append("router_up 1")
+    L.append("# HELP router_gpu_count Number of DP backends behind the router.")
+    L.append("# TYPE router_gpu_count gauge")
+    L.append(f"router_gpu_count {GPU_COUNT}")
+
+    L.append("# HELP router_requests_total Requests proxied to each backend.")
+    L.append("# TYPE router_requests_total counter")
+    for i, v in enumerate(total_reqs):
+        L.append(f'router_requests_total{{backend="{i}"}} {v}')
+
+    L.append("# HELP router_inflight In-flight proxied requests per backend.")
+    L.append("# TYPE router_inflight gauge")
+    for i, v in enumerate(inflight):
+        L.append(f'router_inflight{{backend="{i}"}} {v}')
+
+    L.append("# HELP router_errors_total Proxy/upstream errors by kind and status code.")
+    L.append("# TYPE router_errors_total counter")
+    if error_counts:
+        for (kind, code), v in sorted(error_counts.items()):
+            L.append(f'router_errors_total{{kind="{kind}",code="{code}"}} {v}')
+    else:
+        L.append('router_errors_total{kind="none",code="0"} 0')
+
+    L.append("# HELP router_sticky_hits_total Sticky sessions kept on backend (suffix extends).")
+    L.append("# TYPE router_sticky_hits_total counter")
+    L.append(f"router_sticky_hits_total {sticky_hits}")
+    L.append("# HELP router_suffix_miss_moves_total Sticky sessions moved on a suffix/affinity miss.")
+    L.append("# TYPE router_suffix_miss_moves_total counter")
+    L.append(f"router_suffix_miss_moves_total {suffix_miss_moves}")
+    L.append("# HELP router_new_sessions_total Brand-new sessions bound to a backend.")
+    L.append("# TYPE router_new_sessions_total counter")
+    L.append(f"router_new_sessions_total {new_sessions}")
+    L.append("# HELP router_overrides_total Sessions rebound off their hashed backend by the overload guard.")
+    L.append("# TYPE router_overrides_total counter")
+    L.append(f"router_overrides_total {override_count}")
+    L.append("# HELP router_tracked_sessions Sessions currently in the affinity map.")
+    L.append("# TYPE router_tracked_sessions gauge")
+    L.append(f"router_tracked_sessions {len(sessions)}")
+
+    snap = prewarm.snapshot()
+    L.append("# HELP router_prewarm_ready Prewarm gate grants readiness (1) or holds /health at 503 (0).")
+    L.append("# TYPE router_prewarm_ready gauge")
+    L.append(f"router_prewarm_ready {1 if snap['ready'] else 0}")
+    L.append("# HELP router_prewarm_state Current prewarm state (1 for the active state).")
+    L.append("# TYPE router_prewarm_state gauge")
+    for st in ("pending", "running", "done", "skipped", "failed", "timeout"):
+        L.append(f'router_prewarm_state{{state="{st}"}} {1 if snap["state"] == st else 0}')
+    L.append("# HELP router_prewarm_failures_total Terminal prewarm failed/timeout transitions since start.")
+    L.append("# TYPE router_prewarm_failures_total counter")
+    L.append(f"router_prewarm_failures_total {prewarm_failures}")
+    return "\n".join(L)
+
+
+async def _scrape_metrics(client: ClientSession, b: str):
+    """Fetch one backend's /metrics text, or None on any failure/non-200."""
+    try:
+        async with client.get(b + "/metrics", timeout=ClientTimeout(total=10)) as r:
+            if r.status != 200:
+                return None
+            return await r.text()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+async def metrics(request: web.Request) -> web.Response:
+    """Aggregated Prometheus endpoint: router-native + all backends relabeled."""
+    client: ClientSession = request.app["client"]
+    texts = await asyncio.gather(*(_scrape_metrics(client, b) for b in BACKENDS))
+    up = ["# HELP router_backend_up Backend /metrics scrape succeeded (1) or failed (0).",
+          "# TYPE router_backend_up gauge"]
+    for i, t in enumerate(texts):
+        up.append(f'router_backend_up{{backend="{i}"}} {1 if t else 0}')
+    agg = _aggregate_backend_metrics(list(enumerate(texts)))
+    body = "\n".join([_render_router_metrics(), "\n".join(up), agg]).rstrip() + "\n"
+    return web.Response(body=body.encode("utf-8"),
+                        headers={"Content-Type": PROM_CONTENT_TYPE})
+
+
 async def stats(request: web.Request) -> web.Response:
     per_backend_sessions = [0] * GPU_COUNT
     for tgt in sessions.values():
@@ -405,7 +604,9 @@ async def stats(request: web.Request) -> web.Response:
         "sticky_hits": sticky_hits,
         "suffix_miss_moves": suffix_miss_moves,
         "new_sessions": new_sessions,
+        "errors": {f"{k[0]}:{k[1]}": v for k, v in error_counts.items()},
         "prewarm": prewarm.snapshot(),
+        "prewarm_failures": prewarm_failures,
         "time": time.time(),
     })
 
@@ -590,6 +791,9 @@ async def make_app() -> web.Application:
     )
     app.router.add_get("/health", health)
     app.router.add_get("/router/stats", stats)
+    # Aggregated Prometheus endpoint: must precede the catch-all so /metrics is
+    # served by the aggregator instead of being proxied to a single backend.
+    app.router.add_get("/metrics", metrics)
     app.router.add_route("*", "/{tail:.*}", proxy)
 
     app.on_startup.append(_start_prewarm)

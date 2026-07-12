@@ -64,6 +64,8 @@ class RouterTestBase(unittest.TestCase):
         router._rr = 0
         router.SUFFIX_AWARE = True
         router.MAX_SESSIONS = 100_000
+        router.error_counts = {}
+        router.prewarm_failures = 0
         router.prewarm = router.PrewarmGate()
 
 
@@ -528,6 +530,208 @@ class TestWarmOneValidation(RouterTestBase):
             router._wait_healthy = orig_wait
         self.assertEqual(router.prewarm.state, "failed")
         self.assertFalse(router.prewarm.ready)
+
+
+_BACKEND_METRICS_0 = """\
+# HELP vllm:prefix_cache_hits_total Prefix cache hits.
+# TYPE vllm:prefix_cache_hits_total counter
+vllm:prefix_cache_hits_total{model_name="g"} 10
+# HELP vllm:e2e_request_latency_seconds End-to-end latency.
+# TYPE vllm:e2e_request_latency_seconds histogram
+vllm:e2e_request_latency_seconds_bucket{le="0.1"} 3
+vllm:e2e_request_latency_seconds_bucket{le="+Inf"} 7
+vllm:e2e_request_latency_seconds_sum 1.5
+vllm:e2e_request_latency_seconds_count 7
+# HELP vllm:num_requests_running Running requests.
+# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running 2
+"""
+
+_BACKEND_METRICS_1 = """\
+# HELP vllm:prefix_cache_hits_total Prefix cache hits.
+# TYPE vllm:prefix_cache_hits_total counter
+vllm:prefix_cache_hits_total{model_name="g"} 20
+# HELP vllm:e2e_request_latency_seconds End-to-end latency.
+# TYPE vllm:e2e_request_latency_seconds histogram
+vllm:e2e_request_latency_seconds_bucket{le="0.1"} 5
+vllm:e2e_request_latency_seconds_bucket{le="+Inf"} 9
+vllm:e2e_request_latency_seconds_sum 2.5
+vllm:e2e_request_latency_seconds_count 9
+# HELP vllm:num_requests_running Running requests.
+# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running 4
+"""
+
+
+class TestMetricsAggregation(RouterTestBase):
+    def test_relabel_injects_backend_first_label(self):
+        self.assertEqual(
+            router._relabel_line('m{le="0.1"} 5', 1), 'm{backend="1",le="0.1"} 5')
+        self.assertEqual(router._relabel_line("m 3.0", 0), 'm{backend="0"} 3.0')
+        # empty label set must not leave a dangling comma
+        self.assertEqual(router._relabel_line("m{} 3", 2), 'm{backend="2"} 3')
+
+    def test_sample_name_parsing(self):
+        self.assertEqual(router._sample_name('a:b_c{le="1"} 5'), "a:b_c")
+        self.assertEqual(router._sample_name("a:b_c 5"), "a:b_c")
+
+    def test_backend_label_correctness(self):
+        agg = router._aggregate_backend_metrics(
+            [(0, _BACKEND_METRICS_0), (1, _BACKEND_METRICS_1)])
+        self.assertIn('vllm:prefix_cache_hits_total{backend="0",model_name="g"} 10', agg)
+        self.assertIn('vllm:prefix_cache_hits_total{backend="1",model_name="g"} 20', agg)
+        self.assertIn('vllm:num_requests_running{backend="0"} 2', agg)
+        self.assertIn('vllm:num_requests_running{backend="1"} 4', agg)
+
+    def test_help_type_emitted_once_per_family(self):
+        agg = router._aggregate_backend_metrics(
+            [(0, _BACKEND_METRICS_0), (1, _BACKEND_METRICS_1)])
+        self.assertEqual(agg.count("# TYPE vllm:prefix_cache_hits_total counter"), 1)
+        self.assertEqual(agg.count("# HELP vllm:prefix_cache_hits_total"), 1)
+        self.assertEqual(agg.count("# TYPE vllm:e2e_request_latency_seconds histogram"), 1)
+
+    def test_histogram_buckets_passthrough_not_summed(self):
+        agg = router._aggregate_backend_metrics(
+            [(0, _BACKEND_METRICS_0), (1, _BACKEND_METRICS_1)])
+        # both replicas' bucket values kept verbatim, never merged into 8
+        self.assertIn('vllm:e2e_request_latency_seconds_bucket{backend="0",le="0.1"} 3', agg)
+        self.assertIn('vllm:e2e_request_latency_seconds_bucket{backend="1",le="0.1"} 5', agg)
+        self.assertNotIn("le=\"0.1\"} 8", agg)
+        # _sum/_count also stay per-backend
+        self.assertIn('vllm:e2e_request_latency_seconds_sum{backend="0"} 1.5', agg)
+        self.assertIn('vllm:e2e_request_latency_seconds_count{backend="1"} 9', agg)
+        # histogram suffix samples grouped under their family's TYPE line
+        type_pos = agg.index("# TYPE vllm:e2e_request_latency_seconds histogram")
+        bucket_pos = agg.index("vllm:e2e_request_latency_seconds_bucket")
+        self.assertLess(type_pos, bucket_pos)
+
+    def test_scrape_failure_backend_contributes_nothing(self):
+        agg = router._aggregate_backend_metrics([(0, _BACKEND_METRICS_0), (1, None)])
+        self.assertIn('vllm:num_requests_running{backend="0"} 2', agg)
+        self.assertNotIn('backend="1"', agg)
+
+    def test_metrics_handler_end_to_end(self):
+        router.GPU_COUNT = 2
+        router.BACKENDS = ["http://127.0.0.1:8100", "http://127.0.0.1:8101"]
+        router.inflight = [1, 0]
+        router.total_reqs = [5, 7]
+        client = FakeClient([], metrics_texts=[_BACKEND_METRICS_0, _BACKEND_METRICS_1])
+        req = type("R", (), {"app": {"client": client}})()
+        resp = asyncio.run(router.metrics(req))
+        body = resp.body.decode()
+        # router-native + backend passthrough both present
+        self.assertIn('router_requests_total{backend="0"} 5', body)
+        self.assertIn('router_requests_total{backend="1"} 7', body)
+        self.assertIn('router_inflight{backend="0"} 1', body)
+        self.assertIn('router_backend_up{backend="0"} 1', body)
+        self.assertIn('vllm:prefix_cache_hits_total{backend="1",model_name="g"} 20', body)
+        self.assertEqual(resp.headers["Content-Type"], router.PROM_CONTENT_TYPE)
+
+    def test_metrics_handler_marks_failed_backend_down(self):
+        router.GPU_COUNT = 2
+        router.BACKENDS = ["http://127.0.0.1:8100", "http://127.0.0.1:8101"]
+
+        class HalfDownClient(FakeClient):
+            def get(self, url, **kw):
+                if url.startswith("http://127.0.0.1:8101") and url.endswith("/metrics"):
+                    return FakeResp(503, None, "")
+                return super().get(url, **kw)
+
+        client = HalfDownClient([], metrics_texts=[_BACKEND_METRICS_0])
+        req = type("R", (), {"app": {"client": client}})()
+        body = asyncio.run(router.metrics(req)).body.decode()
+        self.assertIn('router_backend_up{backend="0"} 1', body)
+        self.assertIn('router_backend_up{backend="1"} 0', body)
+
+
+class TestRouterNativeMetrics(RouterTestBase):
+    def test_stickiness_counters_rendered(self):
+        router.sticky_hits = 11
+        router.suffix_miss_moves = 3
+        router.new_sessions = 5
+        router.override_count = 2
+        out = router._render_router_metrics()
+        self.assertIn("router_sticky_hits_total 11", out)
+        self.assertIn("router_suffix_miss_moves_total 3", out)
+        self.assertIn("router_new_sessions_total 5", out)
+        self.assertIn("router_overrides_total 2", out)
+
+    def test_stickiness_counters_track_routing_decisions(self):
+        router.inflight = [0, 5]
+        a = {"role": "user", "content": "hi"}
+        b = {"role": "assistant", "content": "hello"}
+        router._pick_backend(sess_req("S1"), chat_body([a]))          # new
+        router.inflight = [9, 0]
+        router._pick_backend(sess_req("S1"), chat_body([a, b]))       # sticky hit
+        router._pick_backend(sess_req("S1"), chat_body([{"role": "user", "content": "reset"}]))  # miss
+        out = router._render_router_metrics()
+        self.assertIn("router_new_sessions_total 1", out)
+        self.assertIn("router_sticky_hits_total 1", out)
+        self.assertIn("router_suffix_miss_moves_total 1", out)
+
+    def test_error_counters_rendered_by_kind_and_code(self):
+        router._bump_error("upstream", 500)
+        router._bump_error("upstream", 500)
+        router._bump_error("proxy", 502)
+        out = router._render_router_metrics()
+        self.assertIn('router_errors_total{kind="upstream",code="500"} 2', out)
+        self.assertIn('router_errors_total{kind="proxy",code="502"} 1', out)
+
+    def test_error_counters_default_zero_line(self):
+        out = router._render_router_metrics()
+        self.assertIn('router_errors_total{kind="none",code="0"} 0', out)
+
+    def test_inflight_and_requests_gauges(self):
+        router.inflight = [2, 3]
+        router.total_reqs = [40, 41]
+        out = router._render_router_metrics()
+        self.assertIn('router_inflight{backend="0"} 2', out)
+        self.assertIn('router_inflight{backend="1"} 3', out)
+        self.assertIn('router_requests_total{backend="0"} 40', out)
+        self.assertIn(f"router_gpu_count {router.GPU_COUNT}", out)
+
+
+class TestPrewarmMetricsGauge(RouterTestBase):
+    def test_prewarm_state_gauge_one_hot(self):
+        router.prewarm = router.PrewarmGate(required=True)
+        router.prewarm.mark_running()
+        out = router._render_router_metrics()
+        self.assertIn('router_prewarm_state{state="running"} 1', out)
+        self.assertIn('router_prewarm_state{state="done"} 0', out)
+        self.assertIn("router_prewarm_ready 0", out)
+
+    def test_prewarm_done_ready_gauge(self):
+        router.prewarm = router.PrewarmGate(required=True)
+        router.prewarm.mark_running()
+        router.prewarm.mark_done()
+        out = router._render_router_metrics()
+        self.assertIn('router_prewarm_state{state="done"} 1', out)
+        self.assertIn("router_prewarm_ready 1", out)
+
+    def test_prewarm_failures_counter_increments(self):
+        self.assertEqual(router.prewarm_failures, 0)
+        router.prewarm = router.PrewarmGate(required=True)
+        router.prewarm.mark_failed("boom")
+        router.prewarm = router.PrewarmGate(required=True)
+        router.prewarm.mark_timeout()
+        self.assertEqual(router.prewarm_failures, 2)
+        out = router._render_router_metrics()
+        self.assertIn("router_prewarm_failures_total 2", out)
+        # gate held at 503 -> ready gauge 0
+        self.assertIn("router_prewarm_ready 0", out)
+
+    def test_prewarm_state_transitions_pending_to_failed(self):
+        g = router.PrewarmGate(required=True)
+        router.prewarm = g
+        self.assertIn('router_prewarm_state{state="pending"} 1',
+                      router._render_router_metrics())
+        g.mark_running()
+        self.assertIn('router_prewarm_state{state="running"} 1',
+                      router._render_router_metrics())
+        g.mark_failed("x")
+        out = router._render_router_metrics()
+        self.assertIn('router_prewarm_state{state="failed"} 1', out)
+        self.assertIn('router_prewarm_state{state="running"} 0', out)
 
 
 if __name__ == "__main__":
