@@ -79,7 +79,12 @@ def smallq_global_prefill_attention(
         page_table=pt,
         softmax_scale=softmax_scale,
         causal=True,
-        num_splits=0,  # FA4 occupancy heuristic (measured ≈ best in-bucket)
+        # Split policy (measured, m3_mixed sweep): FA4's own heuristic
+        # under-splits the production co-batched launch (9x q5 verify rows +
+        # 1x q55 suffix -> 1.89x vs 2.71x at sp4). Fixed 4 splits wins every
+        # small-total-q shape (single q55 4.37x, mixed 2.71x, ragged 4.61x);
+        # larger launches (2+ prefills, q>=160) do best on the heuristic.
+        num_splits=4 if query.shape[0] <= 128 else 0,
         q_descale=q_descale,
         k_descale=k_descale,
         v_descale=v_descale,
