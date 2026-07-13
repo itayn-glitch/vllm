@@ -102,6 +102,15 @@ serve_args=(
   "${EXTRA_SERVE[@]}"
 )
 
+# Optional A/B knob (default OFF — do NOT bake): gemma4 reasoning parser for
+# thinking-mode SSE (`reasoning_content` deltas). WARNING: with a reasoning
+# parser configured the lazy-parser guard (60ec09593) engages the per-token
+# parser for EVERY streamed request — the exact v5 warm-TTFS regression class
+# (+22-43%). Never enable without a version-bench.
+if [ -n "${REASONING_PARSER:-}" ]; then
+  serve_args+=(--reasoning-parser "${REASONING_PARSER}")
+fi
+
 # --- launch one worker per GPU on BACKEND_BASE_PORT+i, then the router on $PORT ---
 # Prod-readiness: we supervise (do NOT `exec` the router) so that (a) bash reaps
 # child zombies, (b) if ANY worker OR the router exits we tear the whole
