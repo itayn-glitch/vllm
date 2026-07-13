@@ -71,3 +71,42 @@ Reference implementation to clone: `v_convert` path in flash_fwd_sm90.py (lines 
 
 STATUS: M10a COMPLETE (design de-risked, GO). M10b-e = scoped kernel port, handed off (needs the
 CuTeDSL edit + on-box JIT iteration; not completed in this session — honest milestone state).
+
+## M10b STATUS (in progress, 2026-07-13)
+Isolated kernel copy `/opt/dlami/nvme/smallq/fa4k/` (shared FA4 tree untouched). Gate harness
+`m10b_test.py` on box (imports the fa4k copy first; bf16-Q + fp8-paged-KV → must hit err<3e-4).
+K-convert CuTeDSL implementation + JIT-debug loop DELEGATED to codex-rescue (focused coding agent,
+manager-mode pattern) with full context: the V-convert template sites, the isolated-copy rule,
+gpu2, the gate. Insertion-point note for K vs V: V converts in the PV epilogue; K must convert in
+the MAIN-loop QK-gemm consumer path (right after pipeline_k.consumer_wait, before the QK mma), the
+one structural difference from the V template. Awaiting codex result (compile + err class).
+
+## M10b PROGRESS + CORRECTED RECIPE (2026-07-13, driven hands-on)
+Key correction from reading the smem build (flash_fwd_sm90.py L318-330): sK is typed by
+`mK.element_type` (= fp8 when K cache is fp8), NOT self.dtype. So the paged fp8 K ALREADY lands in
+an fp8 sK buffer (analogous to V's sV8 staging). The QK MMA is `make_trivial_tiled_mma(self.dtype,...)`
+= bf16 once self.dtype = q.dtype = bf16. The ONLY missing piece: a bf16 compute buffer `sKc` +
+convert sK(fp8)->sKc(bf16) before the QK gemm, and point the QK B-fragment at sKc. This is SMALLER
+than a full "sK8 mirror" (no load-path change; K load already targets sK).
+
+DONE this session:
+- base ctor (flash_fwd.py): APPLIED to fa4k2 (patch_base.py) — relaxed the non-fp8 branch assert so
+  bf16 QK-compute can coexist with fp8-stored V (dtype_pv=dtype=bf16, v_convert=True); added dtype_k/
+  k_convert scaffold (default no-op, subclass overrides).
+- Every remaining site read in full; two isolated copies staged (fa4k, fa4k2); gate harnesses
+  m10b_test.py (op), m10e_identity.py (teacher-identity), m7_bench.sh pattern (M10d A/B) committed.
+
+REMAINING (contained, ~5 edits + JIT-convergence loop — fresh focused block):
+1. interface.py ~L472-478: relax asserts to allow q∈{bf16,fp16} + k=fp8_e4m3 + v=fp8 + page_table;
+   pass k_convert=True to FlashAttentionForwardSm90(...) when so; keep dtype=torch2cute(q.dtype)=bf16.
+2. SM90 ctor: accept k_convert kwarg -> self.k_convert.
+3. smem build (~L318): when k_convert, add `self.sKc_layout = make_smem_layout(self.dtype, ROW_MAJOR,
+   (tile_n, tile_hdim), num_stages)`; add `sKc` field to SharedStorage struct variants (mind D=512
+   smem budget — may need num_stages down).
+4. mma() (~L1075): add sKc param; build `k_convert_fn` mirroring `v_convert_fn` (L1140-1178) but
+   sK(fp8)->sKc(bf16) using self.dtype; partition the QK B-fragment from sKc when k_convert
+   (partition_fragment_ABC ... sQ, sKc); thread k_convert_fn to the 3 QK consumer sites
+   (L1530/1617/1688: after pipeline_k.consumer_wait, before mma_qk_fn(index)).
+5. kernel() body calling self.mma(...): allocate sKc from storage + pass it.
+Gate unchanged: m10b_test.py err<3e-4 (bf16 class). STATUS: base applied; SM90+interface + JIT loop
+NOT completed this session — did not reach the op-gate, not faked. Fresh focused block to finish.
