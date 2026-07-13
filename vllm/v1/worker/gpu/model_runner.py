@@ -1152,11 +1152,28 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 flush=True,
             )
         remap_tree_positions(self.input_buffers.positions, row_starts, shape)
+        # Accepted-path KV canonicalization: after accept, copy each accepted
+        # node's KV from its ROW-order slot to the canonical depth slot, so the
+        # runner's chain-style keep-first-N rewind retains the RIGHT tree path's
+        # KV (the accepted path is scattered across rows, not contiguous).
+        fwd_ctx = self.compilation_config.static_forward_context
+        kv_copy_pairs = []
+        for lname, md in attn_metadata.items():
+            layer = fwd_ctx.get(lname)
+            if layer is None or getattr(md, "slot_mapping", None) is None:
+                continue
+            if getattr(layer, "kv_sharing_target_layer_name", None):
+                continue  # drafter/KV-shared layer: no own cache
+            kv = getattr(layer, "kv_cache", None)
+            cache = kv[0] if isinstance(kv, (list, tuple)) and kv else kv
+            if cache is None or not hasattr(cache, "numel") or cache.numel() == 0:
+                continue
+            kv_copy_pairs.append((cache, md.slot_mapping))
         state = TreeVerifyState(
             shape=shape,
             parents=parents,
             row_starts=row_starts,
-            kv_copy_pairs=[],  # KV canonicalization deferred (M2 correctness)
+            kv_copy_pairs=kv_copy_pairs,
             node_tokens=spec.draft_tokens[:num_reqs, : shape.num_nodes],
         )
         bias = build_tree_bias(state, torch.float32, self.device)
