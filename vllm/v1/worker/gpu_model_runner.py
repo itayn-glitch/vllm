@@ -3584,17 +3584,36 @@ class GPUModelRunner(
             remap_tree_positions,
         )
 
+        dbg = envs.VLLM_WONDERFUL_TREE_MTP_DEBUG
         drafter = getattr(self, "drafter", None)
         shape = getattr(drafter, "_tree_shape", None)
         parents = getattr(drafter, "last_tree_parents", None)
         if shape is None or parents is None or not isinstance(attn_metadata, dict):
+            if dbg:
+                logger.warning(
+                    "TREEDBG verify: shape=%s parents=%s md_dict=%s",
+                    shape is not None,
+                    parents is not None,
+                    isinstance(attn_metadata, dict),
+                )
             return
         snapshot = getattr(self, "_tree_parent_req_ids", None)
         if snapshot is None or snapshot != self.input_batch.req_ids[:num_reqs]:
+            if dbg:
+                logger.warning(
+                    "TREEDBG verify: snapshot mismatch %s vs %s",
+                    snapshot,
+                    self.input_batch.req_ids[:num_reqs],
+                )
             return
         if not bool(
             (num_scheduled_tokens_np[:num_reqs] == shape.num_rows).all()
         ):
+            if dbg:
+                logger.warning(
+                    "TREEDBG verify: nonuniform sched %s",
+                    num_scheduled_tokens_np[:num_reqs],
+                )
             return
         if not is_uniform_tree_step(
             spec_decode_metadata,
@@ -3603,6 +3622,19 @@ class GPUModelRunner(
             self.input_batch.sampling_metadata,
             parents,
         ):
+            if dbg:
+                logger.warning(
+                    "TREEDBG verify: is_uniform_tree_step False (nd=%s "
+                    "greedy=%s parents_B=%s num_reqs=%s)",
+                    spec_decode_metadata.num_draft_tokens
+                    if spec_decode_metadata
+                    else None,
+                    getattr(
+                        self.input_batch.sampling_metadata, "all_greedy", None
+                    ),
+                    parents.shape[0],
+                    num_reqs,
+                )
             return
 
         row_starts = (
@@ -3640,6 +3672,8 @@ class GPUModelRunner(
             seen_md.add(id(md))
             if md.__class__.__name__ == "TritonAttentionMetadata":
                 md.qq_bias = bias
+        if dbg:
+            logger.warning("TREEDBG verify ARMED (B=%d)", num_reqs)
         self._tree_verify_state = state
 
     def _sample(

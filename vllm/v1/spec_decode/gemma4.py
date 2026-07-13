@@ -81,6 +81,16 @@ class Gemma4Proposer(SpecDecodeBaseProposer):
             )
         self.last_tree_parents: torch.Tensor | None = None
         self._tree_num_rejected: torch.Tensor | None = None
+        if envs.VLLM_WONDERFUL_TREE_MTP_DEBUG:
+            import sys as _s
+
+            print(
+                f"TREEDBG init: env_tree={envs.VLLM_WONDERFUL_TREE_MTP} "
+                f"debug={envs.VLLM_WONDERFUL_TREE_MTP_DEBUG} "
+                f"shape_set={self._tree_shape is not None}",
+                file=_s.stderr,
+                flush=True,
+            )
 
     def set_per_group_block_table(self, gid: int, block_table: torch.Tensor) -> None:
         self._per_group_block_tables[gid] = block_table
@@ -142,11 +152,23 @@ class Gemma4Proposer(SpecDecodeBaseProposer):
     def _tree_propose_active(self, sampling_metadata) -> bool:
         self.last_tree_parents = None
         shape = self._tree_shape
-        return (
+        active = (
             shape is not None
             and self.num_speculative_tokens == shape.num_nodes
             and bool(getattr(sampling_metadata, "all_greedy", False))
         )
+        if envs.VLLM_WONDERFUL_TREE_MTP_DEBUG:
+            import sys as _s
+
+            print(
+                f"TREEDBG propose_active={active} shape_set={shape is not None} "
+                f"nspec={self.num_speculative_tokens} "
+                f"greedy={getattr(sampling_metadata, 'all_greedy', None)} "
+                f"env_tree={envs.VLLM_WONDERFUL_TREE_MTP}",
+                file=_s.stderr,
+                flush=True,
+            )
+        return active
 
     def _tree_topk_logprobs(
         self, hidden: torch.Tensor, k: int

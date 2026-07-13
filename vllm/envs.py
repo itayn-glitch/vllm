@@ -107,6 +107,7 @@ if TYPE_CHECKING:
     VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D_MAX_Q: int = 8
     VLLM_WONDERFUL_TREE_MTP: bool = False
     VLLM_WONDERFUL_TREE_MTP_WIDTHS: str = "6,6,6,6"
+    VLLM_WONDERFUL_TREE_MTP_DEBUG: bool = False
     VLLM_GPU_SYNC_CHECK: Literal["warn", "error"] | None = None
     MAX_JOBS: str | None = None
     NVCC_THREADS: str | None = None
@@ -668,6 +669,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_WONDERFUL_TREE_MTP": lambda: bool(
         int(os.getenv("VLLM_WONDERFUL_TREE_MTP", "0"))
+    ),
+    "VLLM_WONDERFUL_TREE_MTP_DEBUG": lambda: bool(
+        int(os.getenv("VLLM_WONDERFUL_TREE_MTP_DEBUG", "0"))
     ),
     "VLLM_WONDERFUL_TREE_MTP_WIDTHS": lambda: os.getenv(
         "VLLM_WONDERFUL_TREE_MTP_WIDTHS", "6,6,6,6"
