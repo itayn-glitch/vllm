@@ -64,6 +64,30 @@ class RejectionSampler:
         elif rejection_sample_method == "block":
             self.use_block_verification = True
 
+    def _tree_call(self, logits, input_batch, state) -> SamplerOutput:
+        """Strict greedy tree accept: emit the longest root-path whose every
+        edge matches the target argmax at its parent (= non-spec greedy)."""
+        from vllm.v1.spec_decode.gemma4_tree import tree_accept
+
+        self._tree_verify_state = None  # one-shot; re-armed each step by runner
+        num_nans = get_num_nans(logits) if self.sampler.compute_nans else None
+        sampled, accepted_len = tree_accept(state, logits, state.node_tokens)
+        num_sampled_raw = (accepted_len + 1).to(torch.int32)
+        num_sampled, num_rejected = get_num_sampled_and_rejected(
+            num_sampled_raw,
+            input_batch.seq_lens,
+            input_batch.cu_num_logits,
+            input_batch.idx_mapping,
+            self.sampler.req_states.prefill_len.gpu,
+        )
+        return SamplerOutput(
+            sampled_token_ids=sampled,
+            logprobs_tensors=None,
+            num_nans=num_nans,
+            num_sampled=num_sampled,
+            num_rejected=num_rejected,
+        )
+
     def _get_logprobs_tensors(
         self,
         input_batch: InputBatch,
@@ -104,6 +128,14 @@ class RejectionSampler:
         input_batch: InputBatch,
         draft_logits: torch.Tensor | None = None,
     ) -> SamplerOutput:
+        # Tree-MTP strict greedy accept (VLLM_WONDERFUL_TREE_MTP): armed by the
+        # runner's verify hook. Replaces chain rejection_sample with a longest
+        # root-path-matching-target-argmax walk (byte-identical to non-spec
+        # greedy by construction).
+        tree_state = getattr(self, "_tree_verify_state", None)
+        if tree_state is not None:
+            return self._tree_call(logits, input_batch, tree_state)
+
         # NOTE(woosuk): We intentionally compute num_nans before sampling to make clear
         # that num_nans is computed before applying penalties and temperature.
         num_nans = get_num_nans(logits) if self.sampler.compute_nans else None

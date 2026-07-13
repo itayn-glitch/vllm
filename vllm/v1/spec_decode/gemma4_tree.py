@@ -42,6 +42,8 @@ class TreeVerifyState:
     row_starts: torch.Tensor
     # [(kv_cache, slot_mapping)] pairs for the accepted-path KV slot copy.
     kv_copy_pairs: list[tuple[torch.Tensor, torch.Tensor]]
+    # [B, num_nodes] drafted token per node (row k+1). Set by the verify hook.
+    node_tokens: torch.Tensor | None = None
     # Filled by tree_accept(): [B] int32 deepest accepted ROW per seq.
     deepest_rows: torch.Tensor | None = None
 

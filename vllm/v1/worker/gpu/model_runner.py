@@ -1101,6 +1101,74 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         torch.accelerator.synchronize()
         self._wonderful_timing_log(stage, started_at, **fields)
 
+    def _tree_setup_verify(self, input_batch, attn_metadata) -> None:
+        """Arm tree verify for a uniform pure-decode all-greedy step whose
+        drafts came from the speculator's tree rollout (parents + req-order
+        snapshot match). Remaps positions to base+depth, attaches per-seq
+        qq_bias, and stashes a TreeVerifyState on the rejection sampler for
+        the accept step. Otherwise leaves everything as chain (lossless)."""
+        spec = self.speculator
+        shape = getattr(spec, "_tree_shape", None)
+        parents = getattr(spec, "last_tree_parents", None)
+        rs = self.rejection_sampler
+        if rs is not None:
+            rs._tree_verify_state = None
+        if (
+            shape is None
+            or parents is None
+            or rs is None
+            or not isinstance(attn_metadata, dict)
+        ):
+            return
+        num_reqs = input_batch.num_reqs
+        snap = getattr(spec, "tree_req_snapshot", None)
+        if snap is None or snap != list(input_batch.req_ids[:num_reqs]):
+            return
+        if parents.shape[0] != num_reqs:
+            return
+        ndpr = input_batch.num_draft_tokens_per_req
+        if ndpr is None or not bool((ndpr[:num_reqs] == shape.num_nodes).all()):
+            return
+        if not bool(getattr(self.sampler, "is_greedy_step", lambda b: False)(input_batch)):
+            return
+
+        from vllm.v1.spec_decode.gemma4_tree import (
+            TreeVerifyState,
+            build_tree_bias,
+            remap_tree_positions,
+        )
+
+        # Query-row layout: query_start_loc[:num_reqs] gives each seq's first
+        # verify row; each seq has num_rows (=num_nodes+1) query rows.
+        row_starts = input_batch.query_start_loc[:num_reqs].to(torch.int64)
+        if envs.VLLM_WONDERFUL_TREE_MTP_DEBUG:
+            import sys as _s
+
+            print(
+                f"TREEDBG-V2 verify ARMED B={num_reqs} rows/seq={shape.num_rows} "
+                f"qsl={input_batch.query_start_loc[: num_reqs + 1].tolist()} "
+                f"logits_idx[:30]={input_batch.logits_indices[:30].tolist()}",
+                file=_s.stderr,
+                flush=True,
+            )
+        remap_tree_positions(self.input_buffers.positions, row_starts, shape)
+        state = TreeVerifyState(
+            shape=shape,
+            parents=parents,
+            row_starts=row_starts,
+            kv_copy_pairs=[],  # KV canonicalization deferred (M2 correctness)
+            node_tokens=spec.draft_tokens[:num_reqs, : shape.num_nodes],
+        )
+        bias = build_tree_bias(state, torch.float32, self.device)
+        seen = set()
+        for md in attn_metadata.values():
+            if id(md) in seen:
+                continue
+            seen.add(id(md))
+            if md.__class__.__name__ == "TritonAttentionMetadata":
+                md.qq_bias = bias
+        rs._tree_verify_state = state
+
     def sample(
         self,
         hidden_states: torch.Tensor,
@@ -1356,6 +1424,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.attn_groups,
                 self.kv_cache_config,
             )
+
+        # Tree-MTP verify hook (VLLM_WONDERFUL_TREE_MTP, default OFF): slots
+        # were just computed by prepare_attn from row-order positions (distinct
+        # per verify row); now remap positions to base+depth for RoPE and attach
+        # the per-seq tree qq_bias. Falls back to plain chain verify (lossless
+        # for arbitrary drafts) on any precondition miss.
+        if not dummy_run and envs.VLLM_WONDERFUL_TREE_MTP:
+            self._tree_setup_verify(input_batch, attn_metadata)
 
         input_ids = input_batch.input_ids
         inputs_embeds = None
