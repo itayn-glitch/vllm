@@ -863,6 +863,13 @@ class TritonAttentionImpl(AttentionImpl):
             and not self.logits_soft_cap
             and self.sinks is None
             and output_scale is None
+            # Volume gate (smallq-vg-bf16 config): the bf16 route pays a
+            # gather/dequant tax proportional to b*max_seqlen_k (~3TB/s,
+            # hardware-bound; M6 A/B: big c20-class mixed launches net ~0).
+            # Fire only on small-volume launches (c1/c8 warm-suffix shapes,
+            # b<=5 @ ~11k ctx); larger launches stay on the M7 route below.
+            and seqused_k.shape[0] * max_seqlen_k
+            <= envs.VLLM_WONDERFUL_SMALLQ_GLOBAL_MAX_VOL
         ):
             from vllm.v1.attention.ops.smallq_global_prefill import (
                 smallq_global_prefill_attention,

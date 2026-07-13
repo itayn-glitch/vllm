@@ -37,7 +37,8 @@ assert a1 in ev
 ev = ev.replace(a1, a1 + (
     "    VLLM_WONDERFUL_SMALLQ_GLOBAL: bool = False\n"
     "    VLLM_WONDERFUL_SMALLQ_GLOBAL_MIN_Q: int = 32\n"
-    "    VLLM_WONDERFUL_SMALLQ_GLOBAL_MAX_Q: int = 256\n"), 1)
+    "    VLLM_WONDERFUL_SMALLQ_GLOBAL_MAX_Q: int = 256\n"
+    "    VLLM_WONDERFUL_SMALLQ_GLOBAL_MAX_VOL: int = 65536\n"), 1)
 a2 = ('    "VLLM_WONDERFUL_FLASH_GLOBAL_MIN_Q": lambda: int(\n'
       '        os.getenv("VLLM_WONDERFUL_FLASH_GLOBAL_MIN_Q", "32")\n'
       '    ),\n')
@@ -51,6 +52,9 @@ ev = ev.replace(a2, a2 + (
     '    ),\n'
     '    "VLLM_WONDERFUL_SMALLQ_GLOBAL_MAX_Q": lambda: int(\n'
     '        os.getenv("VLLM_WONDERFUL_SMALLQ_GLOBAL_MAX_Q", "256")\n'
+    '    ),\n'
+    '    "VLLM_WONDERFUL_SMALLQ_GLOBAL_MAX_VOL": lambda: int(\n'
+    '        os.getenv("VLLM_WONDERFUL_SMALLQ_GLOBAL_MAX_VOL", "65536")\n'
     '    ),\n'), 1)
 open(os.path.join(dst, "envs.py"), "w").write(ev)
 
