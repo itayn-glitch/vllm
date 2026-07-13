@@ -225,6 +225,49 @@ temp-0 was byte-identical, but per the house rule the arm is NOT promotable as-i
 step = bf16-dequant variant (option 1 above): expected ~2.4-2.9x op / ~6-8ms/step — still above the
 material bar — with M7-class arithmetic that the teacher gate has twice blessed.**
 
+## M6 — bf16-dequant variant (2026-07-13; S3 results/smallq-kernel/M6-bf16/) — **TEACHER GATE PASS (0.8726 > 0.8704, no tool_call dip — arithmetic-contract theory CONFIRMED); perf strong @c1/c8 but the ≥5ms c20 variant gate FAILS (−3.3ms, gather tax)**
+Implementation (branch 9b692d343): `VLLM_WONDERFUL_SMALLQ_GLOBAL_MODE=bf16` (default) — one fused
+Triton gather/dequant kernel (fp8→bf16, k/v_scale baked, PADDED layout: seq i at offset i*max_k so
+cu_seqlens_k is host-computable with ZERO device syncs) + FA4 uniform-bf16 varlen split-KV; q
+dequantized exactly as M7 does. fp8 mode kept env-gated as the 4.37x speed ceiling.
+
+**Op-gate (exact prod contract, fp32 oracle):** err 1.1-1.7e-4 = INCUMBENT'S CLASS (fp8 was 3-8e-3).
+| shape | incumbent | bf16 | speedup | (fp8 ref) |
+|---|---|---|---|---|
+| q55/9.6k/b1 | 1161µs | 378µs | **3.07x** | 4.37x |
+| q32/9.6k/b1 | 1167µs | 372µs | 3.14x | 5.49x |
+| mixed 9×q5+1×q55 | 1165µs | 824µs | **1.41x** | 2.71x |
+| mixed ragged | 2876µs | 1097µs | 2.62x | 5.05x |
+Gather tax ~394µs on the 10-seq mixed launch at ~3TB/s — hardware-limited; no crop is possible for
+global attention, so the tax is ineliminable at big co-batched launches.
+
+**A/B (2 seeds, zero-confound, dp-router-v531 DP2, 132 fires, 0/2400 fails):**
+| rung | warm TTFS p50 | p95 | variant gate |
+|---|---|---|---|
+| c1 | **−11.8ms (−11.6%)**, seeds −12.0/−11.2% | −8.1% | — |
+| c8 | **−11.0ms (−7.3%)**, seeds −8.4/−6.1% | −10.8% | — |
+| c20 | **−3.3ms (−1.6%)**, seeds +1.0/−4.2% (NOT separated) | −1.5% (not worse) | **✗ FAIL vs ≥5ms** |
+Cold neutral (±2%); tools 0 non-200, c1 tool-TTFT 123.5 vs 121.6 = TIE (the M4 +20ms flag was
+small-n noise, resolved); accept-len counters identical.
+
+**Teacher matrix (same protocol/exposure as M5, MAX_Q=1e6, double-pass bitwise 46/46):**
+| arm | top1 | KLmean | fl>0.5/fl>2 | tool_call | long_ctx | verdict |
+|---|---|---|---|---|---|---|
+| incumbent | 0.8704 | 0.2234 | 368/109 | 0.8220 | 0.8677 | — |
+| **bf16 (M6)** | **0.8726** | **0.1975** | **363/107** | **0.8226** | **0.8732** | **✅ PASS — ≥ incumbent on every aggregate, no tool_call dip** |
+| fp8 (M5) | 0.8688 | 0.2761 | 426/156 | −1.45pt dip | 0.8661 | ✗ |
+⇒ **The arithmetic contract was the whole quality story**: identical route/kernel/split policy, only
+dequant-then-dot vs fp8-dot differs, and the matrix flips from FAIL to better-than-incumbent on
+every aggregate (mirrors M7-audit + FA4 Arm-A exactly).
+
+**M6 verdict: quality-clean, c1/c8-strong, c20-blocked by the gather tax.** Promotion options:
+(a) **volume-gated dispatch** (fire bf16 route only when total gather volume is small — e.g.
+b·max_k ≤ ~16k tokens ⇒ single/dual-seq launches): keeps the −11.8/−11.0ms c1/c8 wins, leaves big
+mixed launches on M7 (c20 → exactly baseline). One confirm A/B needed; no new kernel work.
+(b) ship as-is accepting c20 ≈ tie (all rungs not-worse, two clearly better); the ORIGINAL program
+gate (−15ms @c20) is only met by the quality-failed fp8 mode.
+(c) hybrid fp8-for-verify-rows is quality-blocked (verify logits feed MTP acceptance).
+
 ### Ops
 - gpu4+gpu5 claimed owner=smallq (atomic mkdir locks, OWNER stamped). Box lane dir
   /opt/dlami/nvme/smallq/ (nvme ephemeral; S3 is the record). Harness = m7bench.py exact prod
