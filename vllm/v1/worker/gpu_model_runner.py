@@ -3566,6 +3566,82 @@ class GPUModelRunner(
             ec_connector_output,
         )
 
+    def _tree_setup_verify_step(
+        self,
+        spec_decode_metadata,
+        num_reqs: int,
+        num_scheduled_tokens_np,
+        attn_metadata,
+    ) -> None:
+        """Tree-MTP: arm the tree verify for this step if the preconditions
+        hold (uniform pure-decode batch of num_rows tokens/req, all-greedy,
+        parents stored by the proposer for this exact request order). On any
+        mismatch, leaves _tree_verify_state=None -> plain chain verify."""
+        from vllm.v1.spec_decode.gemma4_tree import (
+            TreeVerifyState,
+            build_tree_bias,
+            is_uniform_tree_step,
+            remap_tree_positions,
+        )
+
+        drafter = getattr(self, "drafter", None)
+        shape = getattr(drafter, "_tree_shape", None)
+        parents = getattr(drafter, "last_tree_parents", None)
+        if shape is None or parents is None or not isinstance(attn_metadata, dict):
+            return
+        snapshot = getattr(self, "_tree_parent_req_ids", None)
+        if snapshot is None or snapshot != self.input_batch.req_ids[:num_reqs]:
+            return
+        if not bool(
+            (num_scheduled_tokens_np[:num_reqs] == shape.num_rows).all()
+        ):
+            return
+        if not is_uniform_tree_step(
+            spec_decode_metadata,
+            num_reqs,
+            shape,
+            self.input_batch.sampling_metadata,
+            parents,
+        ):
+            return
+
+        row_starts = (
+            torch.arange(num_reqs, device=self.device, dtype=torch.int64)
+            * shape.num_rows
+        )
+
+        # Per-layer (kv_cache, slot_mapping) pairs for the accepted-path
+        # KV slot copy. Skip KV-shared (drafter) layers: no own cache.
+        fwd_ctx = self.compilation_config.static_forward_context
+        kv_copy_pairs = []
+        seen_md = set()
+        for layer_name, md in attn_metadata.items():
+            layer = fwd_ctx.get(layer_name)
+            if layer is None or getattr(md, "slot_mapping", None) is None:
+                continue
+            if getattr(layer, "kv_sharing_target_layer_name", None):
+                continue
+            kv = getattr(layer, "kv_cache", None)
+            if not kv or kv[0] is None or kv[0].numel() == 0:
+                continue
+            kv_copy_pairs.append((kv[0], md.slot_mapping))
+
+        state = TreeVerifyState(
+            shape=shape,
+            parents=parents,
+            row_starts=row_starts,
+            kv_copy_pairs=kv_copy_pairs,
+        )
+        remap_tree_positions(self.positions, row_starts, shape)
+        bias = build_tree_bias(state, torch.float32, self.device)
+        for md in attn_metadata.values():
+            if id(md) in seen_md:
+                continue
+            seen_md.add(id(md))
+            if md.__class__.__name__ == "TritonAttentionMetadata":
+                md.qq_bias = bias
+        self._tree_verify_state = state
+
     def _sample(
         self,
         logits: torch.Tensor | None,
@@ -3587,6 +3663,25 @@ class GPUModelRunner(
         if self.use_async_scheduling and self._draft_token_req_ids is not None:
             draft_token_ids_cpu, _ = self._get_draft_token_ids_cpu()
             self.input_batch.update_async_spec_token_ids(draft_token_ids_cpu)
+
+        # Tree-MTP verify: strict greedy tree acceptance instead of the
+        # chain rejection sampler (armed by _tree_setup_verify_step).
+        tree_state = getattr(self, "_tree_verify_state", None)
+        if tree_state is not None:
+            from vllm.v1.spec_decode.gemma4_tree import tree_accept
+
+            num_reqs = tree_state.parents.shape[0]
+            node_tokens = spec_decode_metadata.draft_token_ids.view(
+                num_reqs, tree_state.shape.num_nodes
+            )
+            assert logits is not None
+            sampled, _accepted_len = tree_accept(
+                tree_state, logits, node_tokens
+            )
+            return SamplerOutput(
+                sampled_token_ids=sampled,
+                logprobs_tensors=None,
+            )
 
         draft_probs = self._get_spec_decode_draft_probs(spec_decode_metadata)
         sampler_output = self.rejection_sampler(
@@ -4277,6 +4372,20 @@ class GPUModelRunner(
             ) = self._preprocess(
                 scheduler_output, num_tokens_padded, intermediate_tensors
             )
+
+            # Tree-MTP verify-step setup (VLLM_WONDERFUL_TREE_MTP, default
+            # OFF): remap verify-row RoPE positions to base+depth and attach
+            # the per-seq tree attention bias. Any step that does not meet
+            # the preconditions falls back to plain chain verify, which is
+            # lossless for arbitrary draft tokens.
+            self._tree_verify_state = None
+            if envs.VLLM_WONDERFUL_TREE_MTP:
+                self._tree_setup_verify_step(
+                    spec_decode_metadata,
+                    num_reqs,
+                    num_scheduled_tokens_np,
+                    attn_metadata,
+                )
 
         # Set cudagraph mode to none if calc_kv_scales is true.
         # KV scales calculation involves dynamic operations that are incompatible
@@ -5094,6 +5203,21 @@ class GPUModelRunner(
                         spec_decode_metadata,
                         valid_sampled_tokens_count,
                     )
+                    # Tree-MTP: the deepest accepted row is NOT the
+                    # accepted_len-th row (chain assumption) — use the
+                    # accepted path row recorded by tree_accept.
+                    tree_state = getattr(self, "_tree_verify_state", None)
+                    if (
+                        tree_state is not None
+                        and tree_state.deepest_rows is not None
+                    ):
+                        from vllm.v1.spec_decode.gemma4_tree import (
+                            tree_token_indices_to_sample,
+                        )
+
+                        token_indices_to_sample = (
+                            tree_token_indices_to_sample(tree_state)
+                        )
                     total_num_tokens = common_attn_metadata.num_actual_tokens
                     # When padding the batch, token_indices is just a range
                     target_token_ids = self.input_ids.gpu[:total_num_tokens]
@@ -5132,6 +5256,13 @@ class GPUModelRunner(
                 if draft_probs is not None:
                     self._draft_probs = draft_probs
                     self._draft_prob_req_ids = self.input_batch.req_ids.copy()
+
+            # Tree-MTP: snapshot the request order the tree parents were
+            # proposed for; the verify step only arms when it matches.
+            if getattr(self.drafter, "last_tree_parents", None) is not None:
+                self._tree_parent_req_ids = self.input_batch.req_ids.copy()
+            else:
+                self._tree_parent_req_ids = None
 
         return draft_token_ids
 

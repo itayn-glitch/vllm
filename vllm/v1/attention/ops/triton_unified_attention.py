@@ -47,10 +47,11 @@ def can_use_small_q_3d_verifier(
     use_per_seq_causal: bool = False,
     use_mm_prefix: bool = False,
     is_batch_invariant: bool = False,
+    max_q_cap: int = 8,
 ) -> bool:
     return (
         enabled
-        and 1 < max_seqlen_q <= 8
+        and 1 < max_seqlen_q <= max_q_cap
         and sliding_window_val <= 0
         and chunk_lookback == -1
         and use_causal
@@ -302,6 +303,10 @@ def kernel_unified_attention(
     USE_TD: tl.constexpr = False,
     USE_TD_QO: tl.constexpr = False,
     Q_IS_FP8: tl.constexpr = False,
+    # Per-sequence qq-bias tables: bias is laid out (total_query_rows, q_max)
+    # and sequence b's rows start at its global query offset, instead of one
+    # shared (q_local, q_local) table for every sequence.
+    QQ_BIAS_PER_SEQ: tl.constexpr = False,
 ):
     USE_PER_TOKEN_HEAD_SCALES: tl.constexpr = KV_QUANT_MODE >= 2
     USE_FP8_Q_DESCALE: tl.constexpr = KV_QUANT_MODE == 1 and Q_IS_FP8
@@ -404,7 +409,12 @@ def kernel_unified_attention(
         )
 
     if USE_QQ_BIAS:
-        qq_bias_row_ptrs = qq_bias_ptr + query_pos[:, None] * qq_bias_stride_0
+        if QQ_BIAS_PER_SEQ:
+            # query_offset_0 = cur_batch_in_all_start_index + query_pos, i.e.
+            # this sequence's rows start at its global query offset.
+            qq_bias_row_ptrs = qq_bias_ptr + query_offset_0[:, None] * qq_bias_stride_0
+        else:
+            qq_bias_row_ptrs = qq_bias_ptr + query_pos[:, None] * qq_bias_stride_0
 
     loop_lo, loop_hi, max_seq_prefix_len = compute_tile_loop_bounds(
         context_len,
@@ -830,6 +840,8 @@ def unified_attention(
     alibi_slopes=None,
     output_scale=None,
     qq_bias=None,
+    # Per-sequence qq-bias tables (see QQ_BIAS_PER_SEQ in the kernel).
+    qq_bias_per_seq: bool = False,
     # Optional tensor for sinks
     sinks=None,
     # Optional tensor for prefix lengths (PrefixLM support)
@@ -859,6 +871,9 @@ def unified_attention(
     if kv_quant_mode == KVQuantMode.INT4_PER_TOKEN_HEAD:
         assert use_causal and not use_per_seq_causal, (
             "INT4_PER_TOKEN_HEAD only supports causal attention"
+        )
+        assert not qq_bias_per_seq, (
+            "qq_bias_per_seq is not supported by the INT4 kernel"
         )
         from vllm.v1.attention.ops.int4_per_token_head import (
             unified_attention_int4,
@@ -1049,6 +1064,7 @@ def unified_attention(
         use_per_seq_causal=use_per_seq_causal,
         use_mm_prefix=use_mm_prefix,
         is_batch_invariant=is_batch_invariant,
+        max_q_cap=envs.VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D_MAX_Q,
     )
 
     # Launch the 2D kernel if
@@ -1142,6 +1158,7 @@ def unified_attention(
         USE_ALIBI_SLOPES=use_alibi_slopes,
         USE_ALIBI_SQRT=use_alibi_sqrt,
         USE_QQ_BIAS=use_qq_bias,
+        QQ_BIAS_PER_SEQ=qq_bias_per_seq,
         USE_SOFTCAP=(softcap > 0),
         USE_SINKS=(sinks is not None),
         SLIDING_WINDOW=(1 + window_size[0]),

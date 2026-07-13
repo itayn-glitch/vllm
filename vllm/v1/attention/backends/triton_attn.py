@@ -68,6 +68,22 @@ MIN_LAUNCH_GRID_SIZE_2D = 128  # Minimum launch grid size of 2D kernel
 NUM_PAR_SOFTMAX_SEGMENTS = 16  # Number of parallel tiled softmax segments
 
 
+def compute_small_q_3d_scratch_rows(
+    seq_threshold_3d: int,
+    env_rows: int,
+    max_num_seqs: int,
+    num_spec: int,
+) -> int:
+    """Softmax scratch rows for the small-q 3D verifier path.
+
+    The 3D verifier launch needs one scratch row per query token, and a
+    verify step has at most ``max_num_seqs * (num_spec + 1)`` query rows
+    (num_spec drafted tokens + 1 root/bonus row per sequence).
+    """
+    required_rows = max_num_seqs * (num_spec + 1)
+    return max(seq_threshold_3d, env_rows, required_rows)
+
+
 @dataclass
 class TritonAttentionMetadata:
     # NOTE(sang): Definition of context_len, query_len, and seq_len.
@@ -167,9 +183,17 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
         )
         softmax_segm_rows = self.seq_threshold_3D
         if envs.VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D:
-            softmax_segm_rows = max(
-                softmax_segm_rows,
+            spec_cfg = vllm_config.speculative_config
+            num_spec = (
+                spec_cfg.num_speculative_tokens
+                if spec_cfg is not None and spec_cfg.num_speculative_tokens
+                else 0
+            )
+            softmax_segm_rows = compute_small_q_3d_scratch_rows(
+                self.seq_threshold_3D,
                 envs.VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D_ROWS,
+                vllm_config.scheduler_config.max_num_seqs,
+                num_spec,
             )
         headdim_padded = next_power_of_2(self.headdim)
         self.softmax_segm_output = torch.empty(
@@ -706,6 +730,11 @@ class TritonAttentionImpl(AttentionImpl):
 
         mm_prefix_range_tensor = attn_metadata.mm_prefix_range_tensor
 
+        # Tree-MTP verify (VLLM_WONDERFUL_TREE_MTP): per-seq tree attention
+        # bias set by the runner for this step. When present, specialized
+        # q>1 routes must be bypassed — only the unified kernel applies it.
+        tree_qq_bias = getattr(attn_metadata, "qq_bias", None)
+
         if (
             self.use_gemma4_grouped_global_decode_specialization
             and self.attn_type == AttentionType.DECODER
@@ -798,7 +827,10 @@ class TritonAttentionImpl(AttentionImpl):
             if grouped_hit:
                 return output
 
-        if self.use_gemma4_sliding_prefill_specialization:
+        if (
+            self.use_gemma4_sliding_prefill_specialization
+            and tree_qq_bias is None
+        ):
             q_view = query[:num_actual_tokens]
             out_view = output[:num_actual_tokens]
             q_descale_arg = layer._q_scale_float if q_descale is not None else None
@@ -852,6 +884,7 @@ class TritonAttentionImpl(AttentionImpl):
             and attn_metadata.causal is True
             and self._kv_quant_mode == KVQuantMode.FP8_PER_TENSOR
             and not self._is_per_token_head_quant
+            and tree_qq_bias is None
         ):
             from flash_attn_interface import _flash_attn_forward as _flash_global_fwd
             self._flash_global_fire_count = (
@@ -915,6 +948,8 @@ class TritonAttentionImpl(AttentionImpl):
             softmax_segm_expsum=softmax_segm_expsum,
             sinks=self.sinks,
             output_scale=output_scale,
+            qq_bias=tree_qq_bias,
+            qq_bias_per_seq=tree_qq_bias is not None,
             mm_prefix_range=mm_prefix_range_tensor,
             kv_quant_mode=self._kv_quant_mode,
             k_scale_cache=k_scale_cache,
@@ -947,6 +982,7 @@ class TritonAttentionImpl(AttentionImpl):
             max_seqlen_q=max_seqlen_q,
             num_query_tokens=num_query_tokens,
             softmax_segm_rows=softmax_segm_rows,
+            max_q_cap=envs.VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D_MAX_Q,
         )
         if max_seqlen_q != 1 and not small_q_3d:
             self._decode_route_non_decode += 1

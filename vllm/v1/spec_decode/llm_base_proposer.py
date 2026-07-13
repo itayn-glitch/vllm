@@ -415,6 +415,14 @@ class SpecDecodeBaseProposer:
 
         self.cudagraph_dispatcher.initialize_cudagraph_keys(eagle_cudagraph_mode)
 
+    def _tree_propose_active(self, sampling_metadata) -> bool:
+        """Whether this propose() call should run a tree rollout instead of
+        the chain loop. Default False; tree-capable proposers override."""
+        return False
+
+    def _propose_tree(self, **kwargs) -> torch.Tensor:
+        raise NotImplementedError
+
     def _greedy_sample(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Greedy-sample draft tokens from hidden states."""
         if self.use_local_argmax_reduction:
@@ -596,6 +604,17 @@ class SpecDecodeBaseProposer:
             # positions buffer so that subsequent loop iterations
             # (which read via _get_positions) use the correct values.
             self.positions[:batch_size] = positions
+
+        # Tree-MTP (VLLM_WONDERFUL_TREE_MTP): shallow-wide tree rollout
+        # instead of the chain loop. Default False; Gemma4Proposer overrides.
+        if self._tree_propose_active(sampling_metadata):
+            return self._propose_tree(
+                sample_hidden_states=sample_hidden_states,
+                hidden_states=hidden_states,
+                batch_size=batch_size,
+                common_attn_metadata=common_attn_metadata,
+                num_rejected_tokens_gpu=num_rejected_tokens_gpu,
+            )
 
         draft_token_ids, draft_probs = self._sample_draft_tokens(
             sample_hidden_states, sampling_metadata

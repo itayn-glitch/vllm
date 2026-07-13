@@ -13,7 +13,9 @@ from copy import copy
 import torch
 import torch.nn as nn
 
+import vllm.envs as envs
 from vllm.config import VllmConfig, get_layers_from_vllm_config, replace
+from vllm.forward_context import set_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.attention.backend import CommonAttentionMetadata
@@ -57,6 +59,28 @@ class Gemma4Proposer(SpecDecodeBaseProposer):
         self._centroids_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self._centroids_inputs: dict[int, torch.Tensor] = {}
         self._centroids_outputs: dict[int, torch.Tensor] = {}
+
+        # Tree-MTP (VLLM_WONDERFUL_TREE_MTP, default OFF): fixed per-level
+        # width tree rollout. Parents of the most recent tree proposal are
+        # kept for the runner's verify step ([B, num_nodes] row indices).
+        self._tree_shape = None
+        if envs.VLLM_WONDERFUL_TREE_MTP:
+            from vllm.v1.spec_decode.tree import TreeShape
+
+            shape = TreeShape.from_str(envs.VLLM_WONDERFUL_TREE_MTP_WIDTHS)
+            assert len(set(shape.widths)) == 1, (
+                "tree-MTP rollout requires uniform per-level widths, got "
+                f"{shape.widths}"
+            )
+            self._tree_shape = shape
+            logger.info(
+                "Gemma4 tree-MTP enabled: widths=%s (%d nodes, %d rows)",
+                shape.widths,
+                shape.num_nodes,
+                shape.num_rows,
+            )
+        self.last_tree_parents: torch.Tensor | None = None
+        self._tree_num_rejected: torch.Tensor | None = None
 
     def set_per_group_block_table(self, gid: int, block_table: torch.Tensor) -> None:
         self._per_group_block_tables[gid] = block_table
@@ -111,6 +135,173 @@ class Gemma4Proposer(SpecDecodeBaseProposer):
                     return self._centroids_outputs[size][:T].clone()
             return self.model.get_top_tokens(hidden_states)
         return super()._greedy_sample(hidden_states)
+
+    # ------------------------------------------------------------------
+    # Tree-MTP rollout (VLLM_WONDERFUL_TREE_MTP)
+    # ------------------------------------------------------------------
+    def _tree_propose_active(self, sampling_metadata) -> bool:
+        self.last_tree_parents = None
+        shape = self._tree_shape
+        return (
+            shape is not None
+            and self.num_speculative_tokens == shape.num_nodes
+            and bool(getattr(sampling_metadata, "all_greedy", False))
+        )
+
+    def _tree_topk_logprobs(
+        self, hidden: torch.Tensor, k: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Per-row top-k (logprob, token) from the draft lm_head."""
+        logits = self.model.compute_logits(hidden)
+        logp = torch.log_softmax(logits.float(), dim=-1)
+        vals, toks = torch.topk(logp, k, dim=-1)
+        return vals, toks
+
+    def _tree_expand_metadata(
+        self, cam: CommonAttentionMetadata, batch_size: int, width: int
+    ):
+        """Decode-shaped metadata for batch_size*width single-token rows,
+        every group of `width` rows aliasing one real sequence's KV. The
+        drafter is Q-only KV-shared (no KV writes), so slot collisions in
+        the repeated slot_mapping are never read."""
+        n = batch_size * width
+        ecam = copy(cam)
+        ecam.num_reqs = n
+        ecam.num_actual_tokens = n
+        ecam.max_query_len = 1
+        ecam.query_start_loc = self.arange[: n + 1]
+        ecam.query_start_loc_cpu = torch.from_numpy(
+            self.token_arange_np[: n + 1]
+        ).clone()
+        seq_lens = cam.seq_lens[:batch_size]
+        if self._tree_num_rejected is not None:
+            # Match the chain path: drop the rejected verify rows' stale KV
+            # from the drafter's view (accepted-path KV was already moved to
+            # the canonical slots by the runner's tree_accept).
+            seq_lens = seq_lens - self._tree_num_rejected[:batch_size]
+        ecam.seq_lens = seq_lens.repeat_interleave(width)
+        ecam._seq_lens_cpu = None
+        ecam._num_computed_tokens_cpu = None
+        ecam.block_table_tensor = cam.block_table_tensor[
+            :batch_size
+        ].repeat_interleave(width, dim=0)
+        ecam.slot_mapping = cam.slot_mapping[:batch_size].repeat_interleave(width)
+
+        # Swap per-group block tables with expanded views for the metadata
+        # build, then restore (build slices them to ecam.batch_size()).
+        saved = self._per_group_block_tables
+        self._per_group_block_tables = {
+            gid: bt[:batch_size].repeat_interleave(width, dim=0)
+            for gid, bt in saved.items()
+        }
+        try:
+            _, per_layer_md = self.build_per_group_and_layer_attn_metadata(
+                ecam, draft_index=1
+            )
+        finally:
+            self._per_group_block_tables = saved
+        return ecam, per_layer_md
+
+    def _propose_tree(
+        self,
+        sample_hidden_states: torch.Tensor,
+        hidden_states: torch.Tensor,
+        batch_size: int,
+        common_attn_metadata: CommonAttentionMetadata,
+        num_rejected_tokens_gpu: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Fixed per-level-width tree rollout (widths W, e.g. [6,6,6,6]).
+
+        Level 0 expands the root; levels l>=1 run ONE drafter forward with
+        W rows/seq (input = frontier node tokens, hidden = parent feedback
+        hidden), then keep the top-W (parent-cum + child) logprob children.
+        Returns draft tokens [B, num_nodes] in level-major row order and
+        records parent ROW indices in self.last_tree_parents.
+        """
+        shape = self._tree_shape
+        assert shape is not None
+        W = shape.widths[0]
+        n = batch_size * W
+        child_k = 16
+        self._tree_num_rejected = num_rejected_tokens_gpu
+
+        # positions: constant draft position, W rows per seq. The chain
+        # already wrote the root positions into self.positions[:batch_size].
+        root_pos = self.positions[:batch_size].clone()
+        self.positions[:n] = root_pos.repeat_interleave(W)
+
+        ecam, per_layer_md = self._tree_expand_metadata(
+            common_attn_metadata, batch_size, W
+        )
+        cudagraph_runtime_mode, input_batch_size, batch_size_across_dp = (
+            self._determine_batch_execution_and_padding(n)
+        )
+
+        # ---- level 0: expand the root from the first-pass hidden ----
+        lp0, tok0 = self._tree_topk_logprobs(sample_hidden_states, W)
+        cum = lp0  # [B, W]
+        frontier_tokens = tok0  # [B, W]
+        # feedback hidden for level-0 nodes = root hidden, one per seq.
+        frontier_hidden = hidden_states[:batch_size].unsqueeze(1).expand(
+            batch_size, W, hidden_states.shape[-1]
+        )
+
+        level_tokens = [tok0]
+        level_parents = [
+            torch.zeros(
+                batch_size, W, dtype=torch.int32, device=tok0.device
+            )
+        ]
+
+        for level in range(1, shape.num_levels):
+            self.input_ids[:n] = frontier_tokens.reshape(-1).int()
+            self.hidden_states[:n] = frontier_hidden.reshape(
+                n, -1
+            )
+
+            model_kwargs = {
+                "input_ids": self.input_ids[:input_batch_size],
+                "positions": self._get_positions(input_batch_size),
+                "inputs_embeds": None,
+                "hidden_states": self.hidden_states[:input_batch_size],
+            }
+            with set_forward_context(
+                per_layer_md,
+                self.vllm_config,
+                num_tokens=input_batch_size,
+                num_tokens_across_dp=batch_size_across_dp,
+                cudagraph_runtime_mode=cudagraph_runtime_mode,
+                slot_mapping=self._get_slot_mapping(
+                    input_batch_size, ecam.slot_mapping
+                ),
+            ):
+                last_hidden, fb_hidden = self.model(**model_kwargs)
+
+            # children of every frontier node
+            clp, ctok = self._tree_topk_logprobs(last_hidden[:n], child_k)
+            cand = cum.reshape(batch_size, W, 1) + clp.reshape(
+                batch_size, W, child_k
+            )
+            cand_flat = cand.reshape(batch_size, W * child_k)
+            cum, sel = torch.topk(cand_flat, W, dim=-1)  # [B, W]
+            parent_local = (sel // child_k).to(torch.int32)
+            tokens = ctok.reshape(batch_size, W * child_k).gather(1, sel)
+
+            level_tokens.append(tokens)
+            level_parents.append(
+                parent_local + shape.level_row_start[level - 1]
+            )
+            frontier_tokens = tokens
+            fb = fb_hidden[:n].reshape(batch_size, W, -1)
+            frontier_hidden = fb.gather(
+                1,
+                parent_local.long().unsqueeze(-1).expand(
+                    batch_size, W, fb.shape[-1]
+                ),
+            )
+
+        self.last_tree_parents = torch.cat(level_parents, dim=1)
+        return torch.cat(level_tokens, dim=1).long()
 
     def _setup_centroids_cuda_graphs(self) -> None:
         """Capture CUDA graphs for centroids get_top_tokens at key sizes."""
