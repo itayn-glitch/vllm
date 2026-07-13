@@ -277,16 +277,23 @@ def maybe_incremental_encode(
     """
     if not is_enabled():
         return None
-    # Eligibility: plain str, no offsets, no active truncation.
+    # Eligibility: plain str, no offsets. Truncation is handled as a guard
+    # below (vLLM sets truncation=True + max_length=max_model_len-max_out+1 on
+    # EVERY request as a length ceiling, not an actual truncation), so we do NOT
+    # reject on it here — instead we fall back to a full encode only if the
+    # incremental result would actually exceed max_length.
     if not isinstance(text, str):
         STATS.ineligible += 1
+        _maybe_dump_stats()
         return None
     if encode_kwargs.get("return_offsets_mapping"):
         STATS.ineligible += 1
+        _maybe_dump_stats()
         return None
-    if encode_kwargs.get("truncation") or encode_kwargs.get("max_length") is not None:
-        STATS.ineligible += 1
-        return None
+    # max_length may be an int ceiling; only a would-truncate result falls back.
+    max_length = encode_kwargs.get("max_length")
+    if not isinstance(max_length, int):
+        max_length = None
 
     verify = _env_bool("VLLM_WONDERFUL_INCR_TOKENIZE_VERIFY", "0")
     min_prefix = _env_int("VLLM_WONDERFUL_INCR_TOKENIZE_MIN_PREFIX", 256)
@@ -348,6 +355,16 @@ def maybe_incremental_encode(
         seams = _build_seams(text, ids, full["offset_mapping"], special)
         cache.insert(_Entry(text=text, ids=ids, seams=seams))
 
+    # Truncation guard: vLLM passes max_length as a ceiling. If our (exact)
+    # token count would exceed it, the caller's full encode must apply the
+    # tokenizer's own truncation semantics — fall back rather than guess.
+    if max_length is not None and len(ids) > max_length:
+        STATS.ineligible += 1
+        _maybe_dump_stats()
+        return None
+
+    _maybe_dump_stats()
+
     if verify:
         STATS.verify_checks += 1
         ref = list(tokenizer(text, **encode_kwargs)["input_ids"])
@@ -363,6 +380,29 @@ def maybe_incremental_encode(
             return ref
 
     return ids
+
+
+_last_dump = [0.0]
+
+
+def _maybe_dump_stats() -> None:
+    """Throttled JSON stats dump for out-of-process observation (bench/staging)."""
+    path = os.getenv("VLLM_WONDERFUL_INCR_TOKENIZE_STATS_PATH")
+    if not path:
+        return
+    import time as _t
+
+    now = _t.monotonic()
+    if now - _last_dump[0] < 1.0:
+        return
+    _last_dump[0] = now
+    try:
+        import json as _j
+
+        with open(path, "w") as f:
+            f.write(_j.dumps(STATS.snapshot()))
+    except Exception:
+        pass
 
 
 def get_stats() -> dict[str, int]:

@@ -223,20 +223,21 @@ def test_offsets_requested_falls_through():
     assert it.get_stats()["ineligible"] >= 1
 
 
-def test_truncation_active_falls_through():
+def test_max_length_ceiling_engages_but_over_limit_falls_back():
+    """vLLM passes truncation=True + a large max_length ceiling on EVERY
+    request; that must NOT disable the incremental path (the M2 bug). Only a
+    result that actually exceeds max_length falls back to the full encode."""
     tok = FakeTokenizer()
-    assert (
-        it.maybe_incremental_encode(
-            tok, "hello", {"truncation": True, "max_length": 5}
-        )
-        is None
-    )
-    assert (
-        it.maybe_incremental_encode(
-            tok, "hello", {"truncation": False, "max_length": 5}
-        )
-        is None
-    )
+    s = _conversation(n_turns=6, seed=2)
+    ref = _full(tok, s)
+    big_ceiling = {"truncation": True, "max_length": 10 ** 9,
+                   "add_special_tokens": True}
+    got = it.maybe_incremental_encode(tok, s, big_ceiling)
+    assert got == ref  # engaged, identical
+    # small ceiling below the true length -> fall back (None) so the caller
+    # applies the tokenizer's exact truncation.
+    small = {"truncation": True, "max_length": 3, "add_special_tokens": True}
+    assert it.maybe_incremental_encode(tok, s, small) is None
 
 
 def test_non_str_falls_through():
