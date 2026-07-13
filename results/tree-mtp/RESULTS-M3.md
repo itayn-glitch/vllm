@@ -1,3 +1,36 @@
+# tree-MTP — RESULTS-M3/M4 (FINAL: CLOSED-NEGATIVE, correctness-proven)
+
+## ⛔ FINAL VERDICT — tree-MTP is a CHARACTERIZED NEGATIVE (coordinator decision (b), do-not-ship, default-OFF)
+Correctness is **GREEN**: the shallow-wide tree (D4·[6,6,6,6], q=25) is **byte-identical to the
+production chain-K4 baseline and deterministic (0/10 double-pass) under cudagraphs** on the
+prod V2 runner — the strict tree accept is lossless-equivalent, accept-len ~sim (2.7/3.7 tok).
+**But it does NOT clear the c20 latency gate:** graphed step-time gives **B1 net −3.7 ms**
+(gate −10 ms) and a **B10 LOSS**. Shelved; branch preserved (bundle
+`git-bundles/tree-mtp-de2af7cf2.bundle`), env `VLLM_WONDERFUL_TREE_MTP` default-OFF.
+
+## 🔬 CEILING REFINEMENT (the key scientific correction — do not re-assume)
+The spec-ceiling analysis concluded a shallow-wide tree could net −17/−20 ms **conditional on a
+tree-width cuda graph**, on the premise that **"verify is flat in q"** (measured 69–72 ms flat
+across q=5..25). **That premise is EAGER-ONLY.** Measured here on box, the **GRAPHED q=25 3D
+split-KV verify costs +3.3 ms/step over graphed q=5** (tree 21.0 vs chain 17.7 ms @B1;
+reproduced in the M3-first spike: arm C 21.0 vs arm A 17.4 ms). Mechanism: the small-q 3D
+verifier at q=25 uses more softmax-segment scratch rows (600 vs 120) and processes 5× the
+query rows per seq — graphed, that is a real per-step tax, not free. **This +3.3 ms/step tax
+eats the entire 1-pass first-speech savings** (3 tree passes × 22.35 vs 4 chain passes × 17.68
+= −3.7 ms, not −17). ⇒ **Future spec-dec ceiling analyses must price the GRAPHED verify curve
+vs q, not the eager one.** The eager flat-in-q curve overstates the tree headroom.
+
+## 🔓 UNBLOCK CONDITION (for the shelf)
+tree-MTP becomes viable ONLY if the graphed q=25 verify per-step tax (+3.3 ms) is removed:
+- a faster small-q verify kernel at q=25 (e.g. the smallq/FA4 verify-path work bringing q=25
+  graphed verify down to ~q=5 cost), OR
+- a cheaper tree shape that graphs at a LOWER q (fewer nodes) while still saving ≥1 pass — but
+  M1 showed Q<24 saves 0 passes, so this needs a better drafter or a re-derived shape.
+The eager reuse-shape draft loop also needs replacing with a batched (W·num_reqs, D-1 forwards)
+draft to fix the B10 draft cost — necessary but NOT sufficient (B1 stays verify-bound).
+
+---
+
 # tree-MTP — RESULTS-M3.md (graph capture: draft cost measured, verify-graph blocker characterized)
 
 Branch `opt/tree-mtp`. Prior: M0 design, M1 shape freeze, M2 GATE MET (byte-identical eager
