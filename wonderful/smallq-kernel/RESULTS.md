@@ -315,3 +315,45 @@ Code: branch `opt/smallq-flash-global` — 2 files changed vs v5.3.1 (`triton_at
 block + `envs.py` 5 entries) + 1 new file (`vllm/v1/attention/ops/smallq_global_prefill.py`). The
 box-side additive patcher (`m3_patch.py` + `dispatch_block.py.txt`) reproduces the exact overlay onto
 the baked v5.3.1 files. Image prerequisite: fa4 tree at /opt/fa4 (as in dp-router-v6's bake).
+
+## M8 — external-review gap closure (SHIP-READINESS) (2026-07-13; S3 results/smallq-kernel/M8-review/)
+Review (.cache/m7-confirm-review.md) downgraded smallq-vg-bf16 to CONDITIONAL. Item-by-item:
+
+### [1] Route-filtered teacher re-score ✅ CLOSED — Δ_routed = +0.0013 (≥0), tool_call clean
+Predicate mapping onto the M6 collection (verified from prompts.jsonl lengths + the fork's
+chunked-prefill default ≥2048): the 36 short prompts (63-245 tok) are each ONE b=1 launch with
+q=L ∈ [32,256), vol=L ≤ 65536 → fully ROUTED; the 4 long-context prompts (7912-7950 tok) chunk at
+≥2048 → every chunk >256 → fully EXCLUDED. Re-score of the SAVED per-position M6 outputs (no GPU):
+| subset | positions | triton top1 | bf16 top1 | Δ_top1 | KL (t/bf16) | fl>0.5 | fl>2 |
+|---|---|---|---|---|---|---|---|
+| **ROUTED** | 4,639 | 0.8711 | **0.8724** | **+0.0013** | 0.2714 / **0.2405** | 355/352 | 101/102 |
+| excluded (long_ctx) | 1,270 | 0.8677 | 0.8732 | +0.0055 | 0.0481 / 0.0407 | 13/11 | 8/5 |
+Routed per-category: format +0.0088, multilingual +0.0077, **tool_call +0.0005 (no dip)**,
+instruction +0.0000, hebrew −0.0008 (<1 flip/1000, noise-band). **The excluded long-context gains
+were NOT carrying the pass — the routed subset stands on its own (better top1 AND better KL).**
+Caveat (pre-existing, teacher-set-v2 item): ts1 has no short-suffix-over-long-cached-prefix case;
+the closest evidence is M6 full-exposure long_context (+0.0055 when the kernel computed those
+positions) — directionally supportive. Artifacts: M8-review/{rescore.py,rescore_routed.txt}.
+
+### [2] c20 throughput — diagnosis + noise-floor experiment (M8, gpu6/7)
+Cross-round evidence AGAINST a causal mechanism (M8-review/throughput_rounds.txt): rounds where the
+route fired on ALL c20 launches show c20 tok/s +5.7% (M6 bf16) and +8.1% (M4 fp8); the M7 round —
+where the route is ~inactive at c20 (22 fires total, proven by the dev-log probe) — shows −3.1%.
+A config that does ~nothing at c20 cannot cause −3-5%; base-vs-base tok/s across rounds spans ±2.2%
+with identical config. Decisive experiment (bench8): 3 arms × 2 boots (ABC-CBA) × 3 warm-c20 cells —
+base / vg(65536) / **aa = SMALLQ=1+MAX_VOL=0 (A/A control: identical behavior by construction; its
+delta vs base IS the noise floor)**. Gates: vg c20 RPS & tok/s within −1% OF THE NOISE FLOOR,
+total_p50 +5ms. RESULT: (pending — running)
+
+### [3] MODE env registration ✅ CLOSED
+`VLLM_WONDERFUL_SMALLQ_GLOBAL_MODE: str = "bf16"` registered in envs.py (declaration + lambda);
+ops module consumes via `vllm.envs` with an os.getenv fallback for standalone harness use; the
+box additive patcher updated to bake it. No more "Unknown vLLM environment variable" warnings.
+
+### [4] Durable regression tests ✅ code in (GPU run pending gpu6/7 free)
+`tests/wonderful/test_smallq_global_prefill.py`: predicate boundary tests (q 31/32/255/256,
+vol 65536/65537, nseqs 5/6 @11k, MAX_VOL=0), dispatch source tripwire (same boundaries + global-only
+window + fp8-q fail-closed + output_scale), MODE env registration, and GPU tests (bf16 parity vs
+fp32 oracle single + mixed-ragged, scratch reuse/growth) — skipif without CUDA/FA4. Pure predicate
+helpers `route_bucket_ok`/`route_volume_ok` added to the ops module (dispatch keeps the validated
+inline expression; the tripwire test pins them to each other).
