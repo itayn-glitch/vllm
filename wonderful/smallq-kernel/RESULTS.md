@@ -187,7 +187,43 @@ mixed varlen launch (MTP-verify q=5 rows co-batched with the q≈55 suffix; max_
 - vs the coordinator ladder: **−17.4ms @c20 clears the program's explicit −15ms gate**; below the decomposition's
   20-28ms upper projection because the c10/engine mixed-launch fire is 430µs (2.7x), not 267µs (money-shape 4.4x).
 
-## M5 — teacher-set-v1 decision matrix (exposure: ALL global prefill via FA4 fp8-QK, MAX_Q=1e6 — harsher than the shipped q<256 bucket, per the FA4-adjudication precedent) — RUNNING
+## M5 — teacher-set-v1 decision matrix ⚠️ FAIL-AT-FULL-EXPOSURE (2026-07-13; gpu5; exposure = ALL global prefill via FA4 fp8-QK, `MAX_Q=1e6` — deliberately harsher than the shipped q<256 bucket, chosen because the fixture teacher-forces whole-prompt prefills and the shipped bucket alone barely fires there; FA4-adjudication precedent)
+- Protocol integrity: in-process instrument (enforce_eager, deterministic fp32 lm_head), collection
+  **bitwise-deterministic across a full double pass (46/46)**; the matrix's `triton` and `armB` rows
+  reproduce the recorded fixture numbers EXACTLY (0.8704/0.2234/368 and 0.8700) → apples-to-apples.
+- **Result: smallq-full top-1 vs teacher = 0.8688 < incumbent 0.8704 (−0.16pt = 18/11,257 positions);
+  KL mean 0.2761 vs 0.2234; hi-margin flips 426/156 vs 368/109. Tools 6/8, Hebrew 10/10 (equal);
+  exact-gen 7/22 vs 9/22.** Per-category: WINS format +2.1, multilingual +2.1, hebrew +0.3,
+  instruction +0.2; LOSES long_context −0.16 and **tool_call −1.45** — the program's two most
+  important categories. Layerwise drift profile ≈ recorded armB (diffuse accumulation to 0.10@L59).
+- **Verdict: the standing gate (top-1 ≥ 0.8704) is NOT passed at this exposure → do NOT promote as-is;
+  env stays default OFF.** Context for the decision (not a substitute for the gate): the shipped
+  exposure is a small subset (warm ~55-tok suffix rows only, ~11 fires/turn vs 100% of positions in
+  this test), and at shipped exposure temp-0 outputs were byte-identical across arms (M3: 1 prompt;
+  M4: 5-prompt corpus). This mirrors the FA4 Arm-B story: fp8-QK-dot is a numerical peer at op level
+  but tracks the bf16 teacher slightly worse than the bf16-dequant incumbent on global layers.
+- **Paths forward (priced, for the coordinator):**
+  1. **bf16-dequant variant (Arm-A-class arithmetic — the quality-proven contract):** FA4 requires
+     uniform dtype → gather+dequant KV to bf16 scratch + bf16 q. Measured: kernel 269µs + dequant
+     ~120-200µs ≈ 390-470µs = **2.4-2.9x** (vs 4.4x fp8) → ~6-8ms/step, still ≥ the lane's material
+     bar; quality should match M7's class (same dequant-dot). One more M2-style pass + rerun M5.
+  2. Shrink the bucket to q∈[32,64) (92% of warm fires; FLASHHIST) → smaller exposure, nearly all of
+     the warm win kept; teacher matrix still can't measure that exposure directly (needs a
+     production-shaped quality probe instead).
+  3. Accept-with-argument (full-exposure delta bounds the shipped-exposure delta; temp-0 identity as
+     supporting evidence) — NOT recommended without a decision-matrix-grade production-shaped probe.
+
+## FINAL LANE VERDICT (2026-07-13)
+**Perf: proven and gated-in.** FA4 direct-paged split-KV route = q55 4.37x / q32 5.49x op-level
+(L2-defeated), c10 mixed-launch 2.71x, and the full version-bench A/B passes every perf gate
+(warm TTFS −17.4ms @c20 p50 vs the −15ms gate, −21.5ms @c8, −10.8ms @c1; p95 better; cold neutral;
+tools 0 non-200; accept-len flat; 0/3600 fails).
+**Quality: the fp8-QK contract fails the strict teacher gate at full exposure (0.8688 < 0.8704,
+−0.16pt), driven by long_context/tool_call.** Shipped-bucket exposure is far smaller and end-to-end
+temp-0 was byte-identical, but per the house rule the arm is NOT promotable as-is.
+**Status: HOLD (env default OFF, code merged on branch, all gates documented). Recommended next
+step = bf16-dequant variant (option 1 above): expected ~2.4-2.9x op / ~6-8ms/step — still above the
+material bar — with M7-class arithmetic that the teacher gate has twice blessed.**
 
 ### Ops
 - gpu4+gpu5 claimed owner=smallq (atomic mkdir locks, OWNER stamped). Box lane dir
