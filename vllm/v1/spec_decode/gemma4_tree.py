@@ -85,11 +85,15 @@ def remap_tree_positions(
 
 
 def build_tree_bias(
-    state: TreeVerifyState, dtype: torch.dtype, device: torch.device
+    state: TreeVerifyState,
+    dtype: torch.dtype,
+    device: torch.device,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Per-seq qq_bias buffer, laid out (B*num_rows, num_rows) so the kernel
-    can index rows by GLOBAL query row (qq_bias_per_seq=True)."""
-    return build_qq_bias(state.parents, state.shape, dtype, device)
+    can index rows by GLOBAL query row (qq_bias_per_seq=True). If ``out`` is
+    given, writes in-place (stable pointer for cuda-graph replay)."""
+    return build_qq_bias(state.parents, state.shape, dtype, device, out=out)
 
 
 def tree_accept(

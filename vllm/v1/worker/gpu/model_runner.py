@@ -1138,6 +1138,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             remap_tree_positions,
         )
 
+        # Persistent qq_bias buffer (stable pointer so the verify cuda graph
+        # replays against updated-in-place contents). Allocated once.
+        if getattr(self, "_tree_qq_bias_buf", None) is None:
+            self._tree_qq_bias_buf = torch.empty(
+                self.max_num_reqs * shape.num_rows,
+                shape.num_rows,
+                dtype=torch.float32,
+                device=self.device,
+            )
+
         # Query-row layout: query_start_loc[:num_reqs] gives each seq's first
         # verify row; each seq has num_rows (=num_nodes+1) query rows.
         row_starts = input_batch.query_start_loc[:num_reqs].to(torch.int64)
@@ -1176,7 +1186,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             kv_copy_pairs=kv_copy_pairs,
             node_tokens=spec.draft_tokens[:num_reqs, : shape.num_nodes],
         )
-        bias = build_tree_bias(state, torch.float32, self.device)
+        bias = build_tree_bias(
+            state, torch.float32, self.device, out=self._tree_qq_bias_buf
+        )
         seen = set()
         for md in attn_metadata.values():
             if id(md) in seen:

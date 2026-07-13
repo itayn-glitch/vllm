@@ -46,6 +46,7 @@ def build_qq_bias(
     shape: TreeShape,
     dtype: torch.dtype,
     device: torch.device,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Per-sequence tree attention bias.
 
@@ -85,8 +86,13 @@ def build_qq_bias(
         visible,
         torch.zeros((), dtype=dtype, device=device),
         torch.full((), float("-inf"), dtype=dtype, device=device),
-    )
-    return bias.reshape(B * num_rows, num_rows)
+    ).reshape(B * num_rows, num_rows)
+    if out is not None:
+        # In-place into a persistent buffer so a captured cuda graph replays
+        # against a stable pointer (contents rewritten each verify step).
+        out[: B * num_rows].copy_(bias)
+        return out[: B * num_rows]
+    return bias
 
 
 def tree_greedy_accept(
