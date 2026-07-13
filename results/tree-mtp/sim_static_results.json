@@ -1,0 +1,96 @@
+{
+  "baseline_chainK4_p50": 4.0,
+  "candidates": {
+    "chain_K4(ref)": {
+      "Q_nodes": 4,
+      "E_acc": 2.357972544878564,
+      "passes_p50": 4.0,
+      "passes_p95": 7.100000000000001,
+      "saved_vs_chainK4": 0.0
+    },
+    "cat[12,6,4,2]": {
+      "Q_nodes": 24,
+      "E_acc": 2.787750791974657,
+      "passes_p50": 4.0,
+      "passes_p95": 6.0,
+      "saved_vs_chainK4": 0.0
+    },
+    "cat[10,6,5,3]": {
+      "Q_nodes": 24,
+      "E_acc": 2.8099260823653642,
+      "passes_p50": 4.0,
+      "passes_p95": 6.0,
+      "saved_vs_chainK4": 0.0
+    },
+    "cat[8,7,5,4]": {
+      "Q_nodes": 24,
+      "E_acc": 2.825765575501584,
+      "passes_p50": 4.0,
+      "passes_p95": 6.0,
+      "saved_vs_chainK4": 0.0
+    },
+    "cat[15,5,3,1]": {
+      "Q_nodes": 24,
+      "E_acc": 2.7391763463569165,
+      "passes_p50": 4.0,
+      "passes_p95": 6.0,
+      "saved_vs_chainK4": 0.0
+    },
+    "cat[16,4,3,1]": {
+      "Q_nodes": 24,
+      "E_acc": 2.7349524815205912,
+      "passes_p50": 4.0,
+      "passes_p95": 6.0,
+      "saved_vs_chainK4": 0.0
+    },
+    "bush[8,(3,2),(2,2),(1,2)]": {
+      "Q_nodes": 20,
+      "E_acc": 2.853220696937698,
+      "passes_p50": 4.0,
+      "passes_p95": 6.0,
+      "saved_vs_chainK4": 0.0
+    },
+    "bush[6,(4,2),(2,2),(1,2)]": {
+      "Q_nodes": 20,
+      "E_acc": 2.8563885955649417,
+      "passes_p50": 4.0,
+      "passes_p95": 6.0,
+      "saved_vs_chainK4": 0.0
+    },
+    "bush[6,(3,3),(2,2),(1,1)]": {
+      "Q_nodes": 20,
+      "E_acc": 2.8342133051742344,
+      "passes_p50": 4.0,
+      "passes_p95": 6.100000000000001,
+      "saved_vs_chainK4": 0.0
+    },
+    "bush[10,(3,2),(2,1),(1,1)]": {
+      "Q_nodes": 19,
+      "E_acc": 2.7497360084477296,
+      "passes_p50": 4.0,
+      "passes_p95": 6.0,
+      "saved_vs_chainK4": 0.0
+    },
+    "bush[8,(4,2),(2,2),(2,1)]": {
+      "Q_nodes": 22,
+      "E_acc": 2.873284054910243,
+      "passes_p50": 4.0,
+      "passes_p95": 6.0,
+      "saved_vs_chainK4": 0.0
+    },
+    "bush[6,(6,2),(3,1),(1,1)]": {
+      "Q_nodes": 22,
+      "E_acc": 2.7972544878563887,
+      "passes_p50": 4.0,
+      "passes_p95": 6.0,
+      "saved_vs_chainK4": 0.0
+    },
+    "bush[12,(4,2),(2,1),(1,1)]": {
+      "Q_nodes": 23,
+      "E_acc": 2.7687434002111933,
+      "passes_p50": 4.0,
+      "passes_p95": 6.0,
+      "saved_vs_chainK4": 0.0
+    }
+  }
+}
