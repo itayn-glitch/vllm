@@ -104,6 +104,11 @@ if TYPE_CHECKING:
     VLLM_WONDERFUL_FLASH_GLOBAL: bool = True
     VLLM_WONDERFUL_FLASH_GLOBAL_MIN_Q: int = 32
     VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D_ROWS: int = 0
+    VLLM_WONDERFUL_INCR_TOKENIZE: bool = False
+    VLLM_WONDERFUL_INCR_TOKENIZE_VERIFY: bool = False
+    VLLM_WONDERFUL_INCR_TOKENIZE_MAX_ENTRIES: int = 256
+    VLLM_WONDERFUL_INCR_TOKENIZE_MAX_CHARS: int = 4_000_000
+    VLLM_WONDERFUL_INCR_TOKENIZE_MIN_PREFIX: int = 256
     VLLM_GPU_SYNC_CHECK: Literal["warn", "error"] | None = None
     MAX_JOBS: str | None = None
     NVCC_THREADS: str | None = None
@@ -659,6 +664,24 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D_ROWS": lambda: int(
         os.getenv("VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D_ROWS", "0")
+    ),
+    # Incremental / session-cached tokenization for warm multi-turn chat:
+    # reuse cached prefix token ids and re-encode only from the last
+    # special-token boundary before divergence (byte/token-identical).
+    "VLLM_WONDERFUL_INCR_TOKENIZE": lambda: bool(
+        int(os.getenv("VLLM_WONDERFUL_INCR_TOKENIZE", "0"))
+    ),
+    "VLLM_WONDERFUL_INCR_TOKENIZE_VERIFY": lambda: bool(
+        int(os.getenv("VLLM_WONDERFUL_INCR_TOKENIZE_VERIFY", "0"))
+    ),
+    "VLLM_WONDERFUL_INCR_TOKENIZE_MAX_ENTRIES": lambda: int(
+        os.getenv("VLLM_WONDERFUL_INCR_TOKENIZE_MAX_ENTRIES", "256")
+    ),
+    "VLLM_WONDERFUL_INCR_TOKENIZE_MAX_CHARS": lambda: int(
+        os.getenv("VLLM_WONDERFUL_INCR_TOKENIZE_MAX_CHARS", "4000000")
+    ),
+    "VLLM_WONDERFUL_INCR_TOKENIZE_MIN_PREFIX": lambda: int(
+        os.getenv("VLLM_WONDERFUL_INCR_TOKENIZE_MIN_PREFIX", "256")
     ),
     # If set, enable PyTorch's GPU<->CPU synchronization debug mode around
     # the worker's `execute_model` and `sample_tokens` calls. Valid values

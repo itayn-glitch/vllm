@@ -478,6 +478,12 @@ class BaseRenderer(ABC, Generic[_T]):
         kwargs = params.get_encode_kwargs()
         if want_offsets:
             kwargs = {**kwargs, "return_offsets_mapping": True}
+        else:
+            from vllm.renderers.incr_tokenize import maybe_incremental_encode
+
+            incr_ids = maybe_incremental_encode(tokenizer, prompt["prompt"], kwargs)
+            if incr_ids is not None:
+                return self._build_tokens_prompt(incr_ids, prompt)
         encoding = tokenizer(prompt["prompt"], **kwargs)
         return self._build_tokens_prompt(
             encoding["input_ids"],
