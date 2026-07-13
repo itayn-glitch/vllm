@@ -84,6 +84,14 @@ CHAT_PATHS = ("/v1/chat/completions",)   # paths whose body carries a `messages`
 MAX_SESSIONS = 100_000          # in-memory map cap (evict oldest)
 OVERRIDE_SLACK = 4              # override if inflight[h] > 2*min_inflight + OVERRIDE_SLACK
 SUFFIX_AWARE = os.getenv("VLLM_ROUTER_SUFFIX_AWARE", "1").strip() not in ("0", "false", "no", "")
+# Content-addressed stickiness WITHOUT a session id (spike, default OFF): when a
+# request carries no session header, route on the conversation-prefix content the
+# router already hashes -- a request that strictly EXTENDS a recently-forwarded
+# conversation goes to the backend that holds that conversation's KV; a brand-new
+# conversation goes to least-inflight (balance). Overload-override preserved.
+# Caveat: byte-identical openings (shared system prefix + repeated greeting) hash
+# alike and cannot be disambiguated by content -- see _pick_backend_prefix.
+PREFIX_ROUTING = os.getenv("VLLM_ROUTER_PREFIX_ROUTING", "0").strip().lower() in ("1", "true", "yes", "on")
 WARMUP_PROMPT_FILE = os.getenv("WARMUP_PROMPT_FILE", "").strip()   # optional shared-prefix prewarm
 PREWARM_TIMEOUT_S = float(os.getenv("PREWARM_TIMEOUT_S", "180"))   # cap on warmup requests (post-health)
 _TRUTHY = ("1", "true", "yes", "on")
@@ -115,6 +123,12 @@ sticky_hits = 0
 suffix_miss_moves = 0
 new_sessions = 0
 _rr = 0
+# prefix-routing (no-session-id content stickiness) map + counters.
+# conversation full-chain-hash -> backend idx, bounded LRU (reuses MAX_SESSIONS).
+prefix_map: "OrderedDict[str, int]" = OrderedDict()
+prefix_hits = 0        # request strictly extended a stored conversation prefix
+prefix_new = 0         # brand-new conversation -> least-inflight
+prefix_overrides = 0   # sticky target too hot -> shed to least-inflight
 
 
 class PrewarmGate:
@@ -300,10 +314,61 @@ def _pick_backend_sticky(sess: str) -> int:
     return target
 
 
+def _pick_backend_prefix(body: bytes, path: str) -> int:
+    """Content-addressed stickiness for a request with NO session id.
+
+    Route on the conversation-prefix content the router already hashes:
+      * find the LONGEST stored conversation this request STRICTLY EXTENDS
+        (its cum[k-1] equals a stored full-chain hash for some k < n) and route
+        to that backend -> reuses that conversation's KV                [prefix_hits]
+      * no stored prefix matched (brand-new / turn-1) -> least-inflight  [prefix_new]
+    Overload-override kept: if the matched backend's inflight exceeds
+    2*min_inflight + OVERRIDE_SLACK, shed to least-inflight              [prefix_overrides]
+    (accepts a locality loss to preserve balance). The (possibly longer) request
+    chain-hash is then stored -> backend so the next turn sticks.
+
+    Collision caveat: two DIFFERENT conversations whose messages are byte-identical
+    (same baked system prefix + same opening greeting, temp=0 identical replies)
+    produce the SAME chain hash and are indistinguishable by content -- the later
+    one is pulled onto the earlier one's backend (a locality loss for it, and a
+    balance skew as many identical openings converge on one backend). This is
+    exactly what a unique session id disambiguates for free.
+    """
+    global prefix_hits, prefix_new, prefix_overrides
+    fp = _fingerprint(body, path)          # (n, cum) or None
+    if fp is None:
+        return _least_inflight()           # unparseable / non-chat -> balance
+    n, cum = fp
+    target = None
+    for k in range(n - 1, 0, -1):          # longest strict prefix first (k < n)
+        b = prefix_map.get(cum[k - 1])
+        if b is not None:
+            target = b
+            break
+    if target is None:
+        target = _least_inflight()
+        prefix_new += 1
+    else:
+        if inflight[target] > 2 * min(inflight) + OVERRIDE_SLACK:
+            alt = _least_inflight()
+            if alt != target:
+                prefix_overrides += 1
+                target = alt
+        prefix_hits += 1
+    full = cum[n - 1]
+    prefix_map[full] = target
+    prefix_map.move_to_end(full)
+    if len(prefix_map) > MAX_SESSIONS:
+        prefix_map.popitem(last=False)
+    return target
+
+
 def _pick_backend(request: web.Request, body: bytes) -> int:
     global sticky_hits, suffix_miss_moves, new_sessions
     sess = _session_id(request)
     if sess is None:
+        if PREFIX_ROUTING:
+            return _pick_backend_prefix(body, request.rel_url.path)
         return _least_inflight()
 
     if not SUFFIX_AWARE:
@@ -405,6 +470,11 @@ async def stats(request: web.Request) -> web.Response:
         "sticky_hits": sticky_hits,
         "suffix_miss_moves": suffix_miss_moves,
         "new_sessions": new_sessions,
+        "prefix_routing": PREFIX_ROUTING,
+        "prefix_hits": prefix_hits,
+        "prefix_new": prefix_new,
+        "prefix_overrides": prefix_overrides,
+        "tracked_prefixes": len(prefix_map),
         "prewarm": prewarm.snapshot(),
         "time": time.time(),
     })
@@ -601,6 +671,7 @@ async def make_app() -> web.Application:
 
 
 if __name__ == "__main__":
+    log.info("prefix_routing (no-session-id content stickiness) = %s", PREFIX_ROUTING)
     log.info("router starting: %d backend(s) %s -> :%d (suffix_aware=%s, prewarm_file=%s, "
              "prewarm_timeout=%.0fs, prewarm_required=%s, allow_degraded=%s)",
              GPU_COUNT, BACKENDS, LISTEN_PORT, SUFFIX_AWARE,
