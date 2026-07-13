@@ -107,6 +107,7 @@ if TYPE_CHECKING:
     VLLM_WONDERFUL_SMALLQ_GLOBAL_MIN_Q: int = 32
     VLLM_WONDERFUL_SMALLQ_GLOBAL_MAX_Q: int = 256
     VLLM_WONDERFUL_SMALLQ_GLOBAL_MAX_VOL: int = 65536
+    VLLM_WONDERFUL_SMALLQ_GLOBAL_MODE: str = "bf16"
     VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D_ROWS: int = 0
     VLLM_GPU_SYNC_CHECK: Literal["warn", "error"] | None = None
     MAX_JOBS: str | None = None
@@ -672,6 +673,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_WONDERFUL_SMALLQ_GLOBAL_MAX_VOL": lambda: int(
         os.getenv("VLLM_WONDERFUL_SMALLQ_GLOBAL_MAX_VOL", "65536")
+    ),
+    "VLLM_WONDERFUL_SMALLQ_GLOBAL_MODE": lambda: os.getenv(
+        "VLLM_WONDERFUL_SMALLQ_GLOBAL_MODE", "bf16"
     ),
     "VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D_ROWS": lambda: int(
         os.getenv("VLLM_WONDERFUL_TRITON_ATTN_SMALL_Q_3D_ROWS", "0")

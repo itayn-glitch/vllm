@@ -35,10 +35,35 @@ import triton
 import triton.language as tl
 
 _fa4_fwd = None
-_MODE = os.getenv("VLLM_WONDERFUL_SMALLQ_GLOBAL_MODE", "bf16")
+
+
+def _resolve_mode() -> str:
+    """Registered typed env (vllm.envs) with a plain-os fallback so the module
+    also works standalone in the op harness outside a vLLM tree."""
+    try:
+        from vllm import envs as _envs
+        return _envs.VLLM_WONDERFUL_SMALLQ_GLOBAL_MODE
+    except Exception:
+        return os.getenv("VLLM_WONDERFUL_SMALLQ_GLOBAL_MODE", "bf16")
+
+
+_MODE = _resolve_mode()
 
 # Reusable padded bf16 KV scratch (grown on demand, never shrunk), per device.
 _scratch: dict = {}
+
+
+def route_bucket_ok(max_seqlen_q: int, min_q: int = 32, max_q: int = 256) -> bool:
+    """The q-bucket predicate of the SMALLQ dispatch (triton_attn.py) —
+    mirrors `MIN_Q <= max_seqlen_q < MAX_Q` exactly; unit-tested for boundaries."""
+    return min_q <= max_seqlen_q < max_q
+
+
+def route_volume_ok(num_seqs: int, max_seqlen_k: int,
+                    max_vol: int = 65536) -> bool:
+    """The volume predicate of the SMALLQ dispatch — mirrors
+    `num_seqs * max_seqlen_k <= MAX_VOL` exactly. max_vol=0 disables routing."""
+    return num_seqs * max_seqlen_k <= max_vol
 
 
 def _get_fa4_fwd():
