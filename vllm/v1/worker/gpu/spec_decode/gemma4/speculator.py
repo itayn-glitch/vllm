@@ -188,7 +188,10 @@ class Gemma4Speculator(AutoRegressiveSpeculator):
 
         child_k = 16
         for level in range(1, shape.num_levels):
-            row0 = shape.level_row_start[level]
+            # node_tokens/parents are NODE-indexed (0-based); level l's nodes
+            # begin at node column = level_row_start[level] - 1 (the -1 drops
+            # the root row). Parent VALUES stay ROW-indexed (see below).
+            node0 = shape.level_row_start[level] - 1
             cand_lp = torch.empty(num_reqs, W, child_k, device=dev)
             cand_tok = torch.empty(
                 num_reqs, W, child_k, dtype=torch.int64, device=dev
@@ -216,9 +219,9 @@ class Gemma4Speculator(AutoRegressiveSpeculator):
             parent_w = sel // child_k  # which frontier slot
             child_i = sel % child_k
             tokens = cand_tok.reshape(num_reqs, W * child_k).gather(1, sel)
-            node_tokens[:, row0 : row0 + W] = tokens
-            # parent ROW index = previous level's row0 + parent_w
-            parents[:, row0 : row0 + W] = (
+            node_tokens[:, node0 : node0 + W] = tokens
+            # parent ROW index = previous level's first ROW + parent_w
+            parents[:, node0 : node0 + W] = (
                 shape.level_row_start[level - 1] + parent_w
             ).to(torch.int32)
             frontier_tokens = tokens
