@@ -47,6 +47,31 @@ existing centroids graphs), `llm_base_proposer` hook, `gpu_model_runner.py`
 `_tree_setup_verify_step` (qq_bias + position remap + kv_copy_pairs) and the `_sample`
 tree-accept branch. These are the exact operations the V2 port needs; they transfer 1:1.
 
+## V2 FLOW (traced end-to-end; de-risks the port)
+`gpu/model_runner.py`: real draft is `draft_tokens = self.speculator.propose(...)` (line 1201)
+→ `self.req_states.draft_tokens[idx_mapping] = draft_tokens` (1221) → scheduler schedules them
+as `scheduled_spec_decode_tokens` (flat list/req, level-major) next step → verify builds
+`logits_indices` via `combine_sampled_and_draft_tokens` (981), `input_batch.num_draft_tokens`
+counts them → `sample()` (1104) calls `rejection_sampler(logits, input_batch, draft_logits)`
+(1145) when `num_draft_tokens>0`. **With `NUM_SPEC=24` the scheduler already appends 24 flat
+draft positions/req → exactly 25 verify rows/req = q=25. No scheduler change needed.** The
+tree PARENTS (not carried by the scheduler) flow out-of-band via a `Gemma4Speculator`
+attribute set in `propose`, read at verify time, guarded by a req-order snapshot (async-safe:
+propose at step N sets parents for the drafts verified at step N+1).
+
+## LOWER-RISK EAGER ROLLOUT (key insight — avoids W-row metadata expansion)
+The drafter is Q-only KV-shared **constant-position**: every frontier node attends to the
+same frozen target KV at the same position, so nodes are mutually independent. ⇒ the tree
+rollout can run **W separate `num_reqs`-shaped draft forwards per level** (reusing the
+existing `_run_model` + decode attn metadata + slot mappings built once, exactly as
+`_multi_step_decode` step 1 does for Gemma4) instead of one W×num_reqs expanded forward.
+Per level l≥1: for each of the W frontier slots, write its token→`input_buffers.input_ids`
+and its feedback hidden→`self.hidden_states`, run `_run_model` (num_reqs rows, eager), take
+`compute_logits`→top-k children; gather W×k candidates, select top-W by cumulative logprob,
+record parent-row + child hidden. Level 0 expands the target `sample_hidden_states` top-W.
+Cost = W·(D−1)+1 eager forwards (≈16) — fine for M2 correctness; graph capture is M3. This
+reuses V2 primitives with ZERO metadata-expansion risk (the part that made a direct port hard).
+
 ## V2 PORT PLAN (the remaining M2 work)
 Target files (all under `vllm/v1/worker/gpu/`):
 1. **Rollout** — `spec_decode/gemma4/speculator.py` + `.../autoregressive/speculator.py`:
@@ -72,6 +97,36 @@ Estimated: a focused work block with 2–3 on-box eager debug cycles (byte-ident
 gate; the accept math is already proven on CPU). The cudagraph re-capture of the tree draft
 loop + q=25 uniform-decode verify graph is **M3** (the spike already priced the verify graph
 at ~21 ms; the draft-loop graph is new but the shapes are fixed → standard capture).
+
+## V2 IMPLEMENTATION STATUS (this session)
+- **Rollout: IMPLEMENTED** (`gpu/spec_decode/gemma4/speculator.py`) — `Gemma4Speculator`
+  `__init__` tree setup + `propose` override + `_propose_tree` (reuse-shape eager rollout:
+  base prefill for root feedback hidden, then per-level W separate num_reqs draft forwards
+  → top-W by cumulative logprob → `draft_tokens[:,:24]` level-major + `last_tree_parents`
+  [B,24] row indices + `tree_req_snapshot`). Syntax-clean, default-off. NOT yet run on box.
+- **Verify hook + accept: SPECIFIED with the two byte-identity-critical details found**:
+  1. **KV/slot vs RoPE decoupling (verify hook, insert in `execute_model` after
+     `prepare_attn` ~line 1351, before the target forward ~1477):** `input_buffers.positions`
+     drives BOTH `prepare_attn`'s slot mapping AND the model RoPE. Verify rows must write KV
+     to ROW-indexed (distinct) slots but attend with DEPTH-indexed RoPE. So: let
+     `prepare_attn` compute slots from row-order positions FIRST (already the default,
+     sequential base..base+24 → distinct), THEN remap `input_buffers.positions` to base+depth
+     in-place (propagates to `input_batch.positions` view used by the forward) and attach the
+     per-seq `qq_bias` to the `TritonAttentionMetadata`. Accepted-path KV canonicalization
+     runs after accept (`gemma4_tree._copy_accepted_path_kv`).
+  2. **Accept row-ordering (`gpu/spec_decode/rejection_sampler.py __call__`):** intercept when
+     a tree state is stashed (set by the verify hook on the sampler instance); reshape `logits`
+     to `[B, num_rows, V]` and run `tree_greedy_accept`. **MUST verify the row order that
+     `combine_sampled_and_draft_tokens` (model_runner ~981) lays into `logits_indices` matches
+     TreeShape level-major (root row position + node rows 1..24)** — this is the first thing to
+     confirm on box (dump logits_indices for a uniform tree step). Return `SamplerOutput` with
+     `num_sampled`/`num_rejected` per the `get_num_sampled_and_rejected` contract.
+- **Why not finished this session:** both hook details (slot/RoPE decoupling, logits row
+  order) are byte-identity-critical and only verifiable by on-box iteration (each cycle
+  ~10 min on a contended box). The lossless property bounds the risk — a wrong rollout stays
+  byte-identical (only accept-len drops); a wrong mask/position/order breaks byte-identity,
+  which the harness detects immediately. Next block: wire the 2 hooks, run
+  base/tree/nospec byte-id harness (already on box, `m2_byteid.py`), iterate to green.
 
 ## M2 gate status
 - Byte-identical greedy vs baseline: **NOT YET** (tree never armed on the prod V2 runner).

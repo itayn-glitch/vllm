@@ -147,7 +147,9 @@ class Gemma4Speculator(AutoRegressiveSpeculator):
         self.input_buffers.positions[:num_reqs] = base_positions
 
         # --- level 0: top-W children of the root ---
-        H = root_hidden.shape[-1]
+        # Feedback hidden (fed to the next draft step) has self.hidden_size,
+        # which differs from the draft logits hidden (root_hidden.shape[-1]).
+        H = self.hidden_states.shape[-1]
         cum = torch.empty(num_reqs, W, device=dev)  # cumulative logprob
         node_tokens = torch.empty(
             num_reqs, shape.num_nodes, dtype=torch.int64, device=dev
@@ -167,6 +169,11 @@ class Gemma4Speculator(AutoRegressiveSpeculator):
         frontier_hidden[:] = fb.unsqueeze(1)
         frontier_tokens = t0  # [num_reqs, W]
 
+        # decode-step layout: 1 token/req. Set query_start_loc = arange and
+        # constant draft positions before building the decode metadata.
+        self.input_buffers.positions[:num_reqs] = base_positions
+        qsl = torch.arange(num_reqs + 1, dtype=torch.int32, device=dev)
+        self.input_buffers.query_start_loc[: num_reqs + 1] = qsl
         # decode-step attn metadata (constant positions -> build once)
         slot_maps = self.block_tables.compute_slot_mappings(
             self.idx_mapping[:num_reqs],
