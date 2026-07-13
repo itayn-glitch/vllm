@@ -170,6 +170,25 @@ mixed varlen launch (MTP-verify q=5 rows co-batched with the q≈55 suffix; max_
   baked in ITS triton_attn.py — for on-box serve the image's own file is patched ADDITIVELY
   (never overwritten) + /opt/fa4 bind-mounted + CuTeDSL cache env, exactly the fa4-integ pattern.
 
+## M4 — version-bench A/B ✅ ALL GATES PASS (2026-07-13; DP2 gpu4/5, image dp-router-v531, ZERO-CONFOUND: both arms bind-mount the IDENTICAL patched triton_attn/envs/ops + /opt/fa4, ONLY `VLLM_WONDERFUL_SMALLQ_GLOBAL` differs; 3 seeds × c1/c8/c20 × 100 req, warm+cold+tool; settle pass absorbs CuTeDSL JIT)
+| gate | requirement | measured | verdict |
+|---|---|---|---|
+| warm TTFS p50 @c20 | ≥ −15ms vs v5.3.1 | **−17.4ms (180.4 vs 197.8, −8.8%)**, seeds −6.5/−9.5/−10.7% | ✅ |
+| warm TTFS p50 @c8 | — | **−21.5ms (133.6 vs 155.1, −13.9%)** | ✅ |
+| warm TTFS p50 @c1 | — | **−10.8ms (90.4 vs 101.2, −10.7%)** | ✅ |
+| warm TTFS p95 | not worse | −6.0/−10.4/−5.3% @c1/c8/c20 | ✅ |
+| warm TTFT p50 | — | −8.8/−9.0/−10.5% | ✅ |
+| cold TTFS p50 | not worse | +0.1/−0.8/+0.5% @c1/c8/c20 (noise) | ✅ |
+| tools | 0 non-200, deltas present | 0 non-200; 12/12 + 60/60 deltas BOTH arms; tool-TTFT c8 tie (157.3 vs 158.5); ⚠️ c1 140.1 vs 120.0 (+20ms, n=12 — small-n flag, c8 n=60 is a tie) | ✅ (flag noted) |
+| MTP accept-len | flat | spec-decode accepted/draft counters IDENTICAL across arms | ✅ |
+| errors | 0 | 0 fails / 3600 warm+cold reqs | ✅ |
+| fires | dispatch sanity | smallq arm 165 fire-log lines (all q∈[32,64) warm suffix); base arm 0 | ✅ |
+- Warm win is seed-separated at every rung and lands in TTFT/first-chunk exactly as the DECOMP predicted.
+- vs the coordinator ladder: **−17.4ms @c20 clears the program's explicit −15ms gate**; below the decomposition's
+  20-28ms upper projection because the c10/engine mixed-launch fire is 430µs (2.7x), not 267µs (money-shape 4.4x).
+
+## M5 — teacher-set-v1 decision matrix (exposure: ALL global prefill via FA4 fp8-QK, MAX_Q=1e6 — harsher than the shipped q<256 bucket, per the FA4-adjudication precedent) — RUNNING
+
 ### Ops
 - gpu4+gpu5 claimed owner=smallq (atomic mkdir locks, OWNER stamped). Box lane dir
   /opt/dlami/nvme/smallq/ (nvme ephemeral; S3 is the record). Harness = m7bench.py exact prod
