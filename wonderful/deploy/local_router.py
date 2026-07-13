@@ -108,7 +108,26 @@ PREWARM_MIN_CACHED_FRACTION = float(os.getenv("PREWARM_MIN_CACHED_FRACTION", "0.
 # How long to wait for every backend to finish loading before prewarm gives up
 # (engine load + CUDA-graph capture is minutes; keep generous).
 WORKER_LOAD_TIMEOUT_S = float(os.getenv("WORKER_LOAD_TIMEOUT_S", "1800"))
-SERVED_MODEL_NAME = os.getenv("SERVED_MODEL_NAME", "wonderful/gemma-ttfs")
+# Model rename (next build, Itzik request 2026-07-13): the image serves BOTH
+# wonderful/gemma-4-31b-it (new primary) and wonderful/gemma-ttfs (back-compat
+# alias) — vLLM's --served-model-name takes multiple names and registers each
+# in /v1/models, so requests naming either are accepted. SERVED_MODEL_NAME may
+# be a space-separated list; the FIRST name is the primary (used here only as
+# the /v1/models fallback for prewarm requests). The router itself never
+# validates the request `model` field — bodies pass through byte-identically
+# and the engine adjudicates, so both names work through the router by
+# construction (tested in test_local_router.py).
+_DEFAULT_SERVED_NAMES = ["wonderful/gemma-4-31b-it", "wonderful/gemma-ttfs"]
+
+
+def _parse_served_model_names(raw) -> list:
+    """Space-separated SERVED_MODEL_NAME -> list of names (default: both)."""
+    names = (raw or "").split()
+    return names or list(_DEFAULT_SERVED_NAMES)
+
+
+SERVED_MODEL_NAMES = _parse_served_model_names(os.getenv("SERVED_MODEL_NAME"))
+SERVED_MODEL_NAME = SERVED_MODEL_NAMES[0]
 # Spike/hang survival: a backend that stalls (stops sending bytes) for longer
 # than this aborts the proxied request -> frees the inflight slot + records a
 # proxy error, instead of wedging forever (the client timeout was total=None,

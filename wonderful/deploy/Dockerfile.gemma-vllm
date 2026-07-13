@@ -163,6 +163,15 @@ ENV PREWARM_REQUIRED=1 \
 # Kept in sync with the entrypoint `:-3` default (baked ENV overrides it).
 ENV NUM_SPEC=3
 
+# Model rename (next build, Itzik 2026-07-13): serve BOTH names — primary
+# wonderful/gemma-4-31b-it (new) + back-compat alias wonderful/gemma-ttfs
+# (existing callers keep working through the transition; drop the alias in a
+# later build once all callers have migrated). Space-separated; the entrypoint
+# word-splits it into repeated --served-model-name values (nargs=+) and the
+# router uses the FIRST name as the primary /v1/models fallback. Kept in sync
+# with the entrypoint + local_router.py defaults (baked ENV overrides them).
+ENV SERVED_MODEL_NAME="wonderful/gemma-4-31b-it wonderful/gemma-ttfs"
+
 # DP-inside-the-container: entrypoint launches GPU_COUNT vLLM workers (ports 8100+)
 # and execs the session-sticky router on :8000 (callers send x-session-id per
 # conversation for sticky routing; /router/stats for observability).

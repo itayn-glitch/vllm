@@ -76,9 +76,17 @@ export PREWARM_REQUIRED="${PREWARM_REQUIRED:-1}"
 export WARMUP_PROMPT_FILE="${WARMUP_PROMPT_FILE:-/models/warmup-prompt.txt}"
 export PREWARM_ALLOW_DEGRADED="${PREWARM_ALLOW_DEGRADED:-0}"
 
+# Model rename (next build, Itzik 2026-07-13): serve BOTH names — primary
+# wonderful/gemma-4-31b-it (new) + back-compat alias wonderful/gemma-ttfs so
+# existing callers keep working through the transition. vLLM --served-model-name
+# is nargs=+: every name is registered in /v1/models and accepted in the request
+# `model` field. Override via space-separated SERVED_MODEL_NAME (Dockerfile
+# bakes the same default — keep both in sync; baked ENV overrides this :-).
+read -r -a SERVED_NAMES <<< "${SERVED_MODEL_NAME:-wonderful/gemma-4-31b-it wonderful/gemma-ttfs}"
+
 serve_args=(
   --host 127.0.0.1
-  --served-model-name "${SERVED_MODEL_NAME:-wonderful/gemma-ttfs}"
+  --served-model-name "${SERVED_NAMES[@]}"
   --trust-remote-code
   # P0 fix 2026-07-09: without these, ANY tool call 400s (voice agents need tools)
   --enable-auto-tool-choice

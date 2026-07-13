@@ -1276,5 +1276,108 @@ class TestLeakGauges(RouterTestBase):
         self.assertIn("container_rss_bytes", body)
 
 
+class TestDualServedModelNames(RouterTestBase):
+    """Next-build rename: primary wonderful/gemma-4-31b-it + back-compat alias
+    wonderful/gemma-ttfs. The router must (a) default to both names with the
+    NEW name primary, and (b) treat the request `model` field as opaque —
+    routing decisions and forwarded bytes are identical for either name."""
+
+    NEW = "wonderful/gemma-4-31b-it"
+    OLD = "wonderful/gemma-ttfs"
+
+    def test_default_names_new_primary_old_alias(self):
+        names = router._parse_served_model_names(None)
+        self.assertEqual(names, [self.NEW, self.OLD])
+        self.assertEqual(router._parse_served_model_names("")[0], self.NEW)
+
+    def test_env_override_space_separated(self):
+        self.assertEqual(router._parse_served_model_names("a/b c/d"),
+                         ["a/b", "c/d"])
+
+    def test_module_primary_is_first_name(self):
+        # SERVED_MODEL_NAME (the /v1/models prewarm fallback) = FIRST name.
+        self.assertEqual(router.SERVED_MODEL_NAME, router.SERVED_MODEL_NAMES[0])
+
+    def test_routing_is_model_name_agnostic(self):
+        # Same session + same messages, model field old vs new -> identical
+        # sticky decision (fingerprint covers `messages` only, never `model`).
+        msgs = [{"role": "user", "content": "hi"}]
+        for model in (self.OLD, self.NEW):
+            body = json.dumps({"model": model, "messages": msgs}).encode()
+            idx = router._pick_backend(sess_req("S-dual"), body)
+            self.assertEqual(idx, router.sessions["S-dual"])
+        self.assertEqual(router.sticky_hits, 1)   # second call = sticky extend
+
+
+class TestSamplingParamPassthrough(RouterTestBase):
+    """Itzik param verification, router leg: top_p / top_k / temperature /
+    thinking-related fields must reach the backend BYTE-IDENTICALLY for both
+    served model names — the router never parses-and-reserializes the body."""
+
+    PARAMS = {"temperature": 2.0, "top_p": 0.33, "top_k": 7,
+              "chat_template_kwargs": {"thinking": True},
+              "tools": [{"type": "function",
+                         "function": {"name": "get_weather",
+                                      "parameters": {"type": "object"}}}],
+              "tool_choice": "auto"}
+
+    def _echo_roundtrip(self, model_name):
+        """Post a param-laden body through the REAL router.proxy over real
+        sockets to an echo backend; return (status, bytes the backend saw)."""
+        async def run():
+            from aiohttp import web as aweb, ClientSession, ClientTimeout
+            from aiohttp.test_utils import TestServer
+
+            seen = {}
+
+            async def echo(request):
+                seen["body"] = await request.read()
+                return aweb.json_response({"ok": True})
+
+            backend_app = aweb.Application()
+            backend_app.router.add_post("/v1/chat/completions", echo)
+            backend = TestServer(backend_app)
+            await backend.start_server()
+
+            router.BACKENDS = [f"http://127.0.0.1:{backend.port}"] * 2
+            router_app = aweb.Application()
+            router_app.router.add_post("/v1/chat/completions", router.proxy)
+            router_app["client"] = ClientSession(
+                timeout=ClientTimeout(total=None, sock_connect=5, sock_read=10))
+            rsrv = TestServer(router_app)
+            await rsrv.start_server()
+            try:
+                body = dict(self.PARAMS)
+                body["model"] = model_name
+                body["messages"] = [{"role": "user", "content": "hi"}]
+                raw = json.dumps(body, sort_keys=True).encode()
+                async with ClientSession() as c:
+                    async with c.post(
+                            f"http://127.0.0.1:{rsrv.port}/v1/chat/completions",
+                            data=raw,
+                            headers={"x-session-id": "S-params",
+                                     "content-type": "application/json"}) as r:
+                        return r.status, raw, seen.get("body")
+            finally:
+                await router_app["client"].close()
+                await rsrv.close()
+                await backend.close()
+
+        return asyncio.run(run())
+
+    def test_params_byte_identical_old_name(self):
+        status, sent, got = self._echo_roundtrip("wonderful/gemma-ttfs")
+        self.assertEqual(status, 200)
+        self.assertEqual(sent, got)
+
+    def test_params_byte_identical_new_name(self):
+        status, sent, got = self._echo_roundtrip("wonderful/gemma-4-31b-it")
+        self.assertEqual(status, 200)
+        self.assertEqual(sent, got)
+        for key in ("top_p", "top_k", "temperature", "chat_template_kwargs",
+                    "tools", "tool_choice"):
+            self.assertIn(key.encode(), got)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
