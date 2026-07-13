@@ -890,6 +890,9 @@ class TritonAttentionImpl(AttentionImpl):
                 k_descale=k_descale,
                 v_descale=v_descale,
                 softmax_scale=self.scale,
+                q_scale_float=layer._q_scale_float,
+                k_scale_float=layer._k_scale_float,
+                v_scale_float=layer._v_scale_float,
             )
             return output
 
