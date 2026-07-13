@@ -110,3 +110,42 @@ REMAINING (contained, ~5 edits + JIT-convergence loop — fresh focused block):
 5. kernel() body calling self.mma(...): allocate sKc from storage + pass it.
 Gate unchanged: m10b_test.py err<3e-4 (bf16 class). STATUS: base applied; SM90+interface + JIT loop
 NOT completed this session — did not reach the op-gate, not faked. Fresh focused block to finish.
+
+## M10b/c/e RESULTS + M10 VERDICT (2026-07-13) — kernel BUILT + quality-VALIDATED; perf-BLOCKED at tile_n=32
+Fused kernel (K-convert-on-load + bf16 QK) landed GREEN on the isolated fa4k copy (subagent
+implemented, I independently verified). Two real bugs found+fixed by the implementer: fp8→bf16 `cvt`
+unsupported by ptxas (hop through fp16 — exact for e4m3; applied to both k_convert_fn AND v_convert_fn);
+smem overflow at D=512 → **tile_n halved 64→32** (the risk M10a pre-flagged). Kernel + diffs on S3
+`M10-fused/kernel/`. Descales folded host-side (k into softmax_scale, v post-multiply output) — exact
+for this model's per-TENSOR fp8 KV.
+
+### OP TABLE (kernel µs, exact prod contract, gpu3)
+| shape | native-fp8 (ceiling) | M6 ext-gather (bf16, shipping) | **M10 fused (bf16)** | fused err vs fp32 |
+|---|---|---|---|---|
+| q55 / 9.6k single | 267 | 378 | **477** (+99, SLOWER) | 1.9e-4 bf16-OK |
+| q32 / 9.6k single | 213 | 372 | **478** (+106, SLOWER) | 1.6e-4 bf16-OK |
+| mixed 9×q5+1×q55 (c10) | ~430 | 824 | **744** (−80, faster) | 1.6e-4 bf16-OK |
+| mixed ragged 10-seq | — | 1097 | **1120** (+23, ~neutral) | 1.9e-4 bf16-OK |
+
+### M10e teacher-IDENTITY ✅: fused vs M6-gather max 2.4e-4, cos 0.999992 → IDENTITY-OK. The fused
+arithmetic == M6's bf16-dequant-dot ⇒ **M6's teacher matrix transfers (top-1 0.8726, Δ_routed +0.0013,
+no tool_call dip)**. Quality gate PASS by identity.
+
+### PERF WALL (named): tile_n=32. The smem budget at D=512 forces tile_n 64→32 (halved MMA
+efficiency), which OFFSETS the removed 394µs gather: fused is net SLOWER than M6 on single-seq
+(+99/+106µs) and ragged (+23µs), and only −80µs on the uniform c10 mixed. So M10-fused at tile_n=32
+does NOT beat the shipping M6 path (smallq-vg-bf16) — the hoped −10..−17ms c20 will NOT materialize,
+and a naive swap would REGRESS c1/c8. **M10d serve A/B deliberately NOT run at tile_n=32** — it would
+measure a compromised kernel and burn a serve cycle to confirm a predicted non-win.
+
+### UNLOCK (the real remaining work): recover tile_n=64 via smem aliasing. sK8 (fp8 staging) is DEAD
+after k_convert_fn writes sKc; sV8 dead after v_convert writes sV. Aliasing the dead staging buffers
+with sKc/sV (they don't co-live) reclaims the ~38KB overflow → tile_n=64 → fused should approach the
+native-fp8 430µs on mixed and cleanly beat M6 everywhere → THEN M10d c20 A/B is worth running. This is
+a focused CuTeDSL smem-lifetime optimization (fresh block), pre-specified.
+
+### M10 VERDICT: fused kernel is BUILT + numerically bf16-identical to M6 (teacher 0.8726 transfers) —
+a validated foundation. But at tile_n=32 it is perf net-neutral/negative vs the shipping M6 path, so it
+is NOT ready to ship as the v6.3 c20 kernel. Shipping candidate remains **smallq-vg-bf16** (validated).
+M10 becomes shippable only after the tile_n=64 smem-aliasing recovery (named, scoped). Honest stop:
+op-gate + M10c + M10e PASS; M10d blocked by the tile_n=32 perf wall.

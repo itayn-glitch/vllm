@@ -74,14 +74,16 @@ def main():
 
         def fused(sp=4):
             # FUSED: bf16 Q, fp8 paged K/V, convert-on-load both, bf16 QK+PV.
+            # op-gate: fold k_scale into softmax_scale, post-scale output by v_scale
+            # (isolates the in-kernel CONVERT + bf16-QK math; per-kvhead descale routing
+            # is a separate integration edit, deferred). Constant KSCALE/VSCALE here.
             o, _ = _flash_attn_fwd(
                 c["q_bf16"], c["kc"], c["vc"],
                 cu_seqlens_q=c["cu"], max_seqlen_q=c["max_q"], max_seqlen_k=c["max_k"],
                 seqused_k=c["seqused_k"], page_table=c["bt"],
-                softmax_scale=SCALE, causal=True, num_splits=sp,
-                k_descale=c["kd"], v_descale=c["vd"],
+                softmax_scale=SCALE * KSCALE, causal=True, num_splits=sp,
             )
-            return o
+            return o * VSCALE
 
         try:
             o = fused().float()
