@@ -1101,6 +1101,30 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         torch.accelerator.synchronize()
         self._wonderful_timing_log(stage, started_at, **fields)
 
+    def _tree_capture_stub(self, input_batch, attn_metadata) -> None:
+        """Attach the persistent qq_bias buffer during a tree-bucket capture
+        (dummy run) so the FULL graph records the qq_bias kernel path. Contents
+        are irrelevant here (rewritten each real verify step)."""
+        spec = self.speculator
+        shape = getattr(spec, "_tree_shape", None)
+        if shape is None:
+            return
+        num_reqs = input_batch.num_reqs
+        ntok = input_batch.num_tokens_after_padding
+        if num_reqs <= 0 or ntok // num_reqs != shape.num_rows:
+            return  # not the q=num_rows verify bucket (e.g. 1-token draft capture)
+        if getattr(self, "_tree_qq_bias_buf", None) is None:
+            self._tree_qq_bias_buf = torch.zeros(
+                self.max_num_reqs * shape.num_rows,
+                shape.num_rows,
+                dtype=torch.float32,
+                device=self.device,
+            )
+        bias = self._tree_qq_bias_buf[: num_reqs * shape.num_rows]
+        for md in attn_metadata.values():
+            if md.__class__.__name__ == "TritonAttentionMetadata":
+                md.qq_bias = bias
+
     def _tree_setup_verify(self, input_batch, attn_metadata) -> None:
         """Arm tree verify for a uniform pure-decode all-greedy step whose
         drafts came from the speculator's tree rollout (parents + req-order
@@ -1459,8 +1483,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # per verify row); now remap positions to base+depth for RoPE and attach
         # the per-seq tree qq_bias. Falls back to plain chain verify (lossless
         # for arbitrary drafts) on any precondition miss.
-        if not dummy_run and envs.VLLM_WONDERFUL_TREE_MTP:
-            self._tree_setup_verify(input_batch, attn_metadata)
+        if envs.VLLM_WONDERFUL_TREE_MTP and isinstance(attn_metadata, dict):
+            if not dummy_run:
+                self._tree_setup_verify(input_batch, attn_metadata)
+            else:
+                # During cuda-graph CAPTURE (dummy runs), attach the qq_bias
+                # buffer at the tree verify bucket so the captured kernel
+                # includes the qq_bias path; real steps rewrite the buffer.
+                self._tree_capture_stub(input_batch, attn_metadata)
 
         input_ids = input_batch.input_ids
         inputs_embeds = None
