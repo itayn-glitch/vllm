@@ -343,10 +343,23 @@ A config that does ~nothing at c20 cannot cause −3-5%; base-vs-base tok/s acro
 with identical config. Decisive experiment (bench8): 3 arms × 2 boots (ABC-CBA) × 3 warm-c20 cells —
 base / vg(65536) / **aa = SMALLQ=1+MAX_VOL=0 (A/A control: identical behavior by construction; its
 delta vs base IS the noise floor)**. Gates: vg c20 RPS & tok/s within −1% OF THE NOISE FLOOR,
-total_p50 +5ms. **RESULT (bench8, 18 cells, 0 fails): vg tok/s +2.7% / RPS +2.5% / total_p50 −12.1ms
-/ TTFS +0.9% vs base — ALL within or better than gates; the A/A control shows +2.8%/+1.9%/−0.7ms,
-i.e. the method's noise floor is ±2-3% on c20 throughput and vg ≡ A/A ≡ noise. The M7-round −3.1%
-was run-to-run noise (base itself spans 6.8% across cells). ✅ CLOSED.** MAX_VOL Pareto: flat by
+total_p50 +5ms. **RESULT (bench8, 18 cells, 0 fails), with contamination annotation (see ⚠️ below):
+clean-only computation (base/1 n=3 vs aa,vg n=6): vg tok/s +0.36% / RPS −0.71% (inside the −1% gate)
+/ total_p50 +7.2ms / TTFS +2.0% — while the A/A control on the SAME clean base shows +0.42% / −1.30%
+/ +15.1ms / +2.2%: the A/A itself exceeds the nominal RPS/total thresholds, i.e. those thresholds sit
+BELOW the method's noise floor at this sample size, and vg is within-or-better-than the A/A on every
+metric ⇒ vg ≡ A/A ≡ noise. The M7-round −3.1% was run-to-run noise. ✅ CLOSED.**
+⚠️ PROVENANCE / CONTAMINATION NOTE (2026-07-13): the host-overhead lane accidentally sent ~190
+foreign requests to this experiment's port 18600 during 09:28–09:32 UTC. Cross-check of cell
+timestamps: **only base/0 (cells written 09:31:37/09:31:48/09:31:58) overlaps** — and its three
+cells are the three lowest tok/s of the whole experiment (1620.5/1558.1/1595.6, incl. the global
+min), consistent with foreign load depressing them. All other windows clean (vg/0 09:37+, aa/0
+09:43+, aa/1 09:49+, vg/1 09:55+, base/1 10:01+). The originally reported all-cells deltas
+(vg tok/s +2.7% etc.) were INFLATED by the down-biased base median; the clean-only numbers above
+replace them as the quoted result — the interleaved A/A design absorbs the loss of base/0 (verdict
+unchanged, margins honest). The mechanism rounds in throughput_rounds.txt (bench 23:31–00:20,
+bench6 00:45–01:22, bench7 01:43–02:20 UTC) and the dev-log fireprobe (02:2x) predate the window —
+no overlap. Artifacts: M8-review/{m8_analysis.txt (all-cells, superseded), m8_analysis_clean.txt}. MAX_VOL Pareto: flat by
 mechanism — no c20 fires for any value ≤65k (dev-log-proven), c1/c8 wins need ≥~44k (b≈4 launches);
 the A/A arm IS the 0-endpoint and shows no benefit from disabling; 65536 sits centered in the flat
 region and stands. Artifacts: M8-review/bench8/ + m8_analyze.
