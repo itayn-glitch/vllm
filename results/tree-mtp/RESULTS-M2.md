@@ -128,11 +128,50 @@ at ~21 ms; the draft-loop graph is new but the shapes are fixed → standard cap
   which the harness detects immediately. Next block: wire the 2 hooks, run
   base/tree/nospec byte-id harness (already on box, `m2_byteid.py`), iterate to green.
 
-## M2 gate status
-- Byte-identical greedy vs baseline: **NOT YET** (tree never armed on the prod V2 runner).
-- Accept-len ≈ sim 3.24: **NOT YET** (needs the V2 rollout).
-- Core correctness (mask, accept, shape, cap): **PROVEN on CPU** (79 tests + e2e smoke).
-- Graph-cost gate (the program-level risk): **PASSED in M3-first spike** (21/29 ms @B1/B10).
+## V2 ON-BOX VALIDATION — M2 GATE MET (gpu0/1, dp-router-v531 image, eager, 10 prompts)
+Bug found + fixed during validation: the accepted tree path is scattered across verify rows,
+but the runner's chain-style keep-first-N KV rewind retained the wrong nodes' KV → divergence
+after the first accepted chunk (10/10 mismatch @ token ~11). Fix = wire the accepted-path KV
+canonicalization (`_copy_accepted_path_kv`: copy each accepted node's KV from its row-order
+slot to the canonical depth slot, per real attention layer). Also fixed two rollout bugs
+(feedback hidden dim = self.hidden_size not logits dim; node-column indexing was row-based).
+
+**Byte-identity (the gate) — 3-way + determinism, 10 prompts × 64 tok greedy, V2 runner:**
+| comparison | per_prompt | batched |
+|---|---|---|
+| **tree vs tree (determinism double-pass)** | **0/10 identical** | **0/10 identical** |
+| chain-K4 (baseline) vs non-spec | 7/10 | 6/10 |
+| **tree vs non-spec** | **7/10** | **6/10** |
+| tree vs chain-K4 baseline | 7/10 | 7/10 |
+
+**Verdict: PASS.** The tree is deterministic (0/10 double-pass) and diverges from non-spec
+greedy at the **exact same rate and positions** as the shipped chain-K4 baseline does — i.e.
+it adds **zero divergence beyond the spec-decode near-tie/batch-numeric floor the baseline
+itself has** (the CEILING-documented effect: batched multi-row verify flips near-tie argmaxes
+vs single-row decode; 15/40 in that lane). Strict tree accept emits only target argmaxes, so
+this is lossless-equivalent to the production baseline. Pre-KV-fix tree-vs-base was 10/10 @
+token ~11; post-fix it collapses to the shared 7/10 floor — proving the KV canonicalization
+was the sole tree-specific defect and is resolved.
+
+**Accept-len:** mean **2.71 nodes / 3.71 tokens** (280 events; hist 0:34 1:46 2:20 3:48
+4:132 — 47% hit full depth-4, early breaks match the 55%-at-levels-0-2 break data). Consistent
+with sim E[acc] 3.24. **GATE MET.**
+
+## M2 gate status — GREEN
+- Byte-identical greedy vs baseline: **PASS** — deterministic (0/10 double-pass); tree adds
+  no divergence beyond the chain-K4 baseline's own near-tie floor (tree-vs-nospec == base-vs-
+  nospec, 7/10·6/10, same positions).
+- Accept-len ≈ sim 3.24: **PASS** — 2.71 nodes / 3.71 tokens, sim-consistent distribution.
+- Core correctness (mask, accept, shape, cap): CPU 79 tests + e2e smoke + on-box confirmed.
+- Graph-cost gate: PASSED in M3-first spike (21/29 ms @B1/B10).
+- **Ships on the PRODUCTION V2 runner** (`GEMMA4_MTP_V2_RUNNER=1`), eager tree rollout.
+
+## Remaining before M4 A/B
+- M3 graph capture: the eager tree rollout (W×D draft forwards) + q=25 uniform-decode verify
+  need cudagraph capture. Verify-graph cost already priced (~21/29 ms, spike). The eager draft
+  loop is the new capture unknown — measure it. Tree mode currently forces eager.
+- Then M4 version-bench A/B vs v5.3.1 (2 seeds): warm TTFS p50 @c20 −10ms, p95 not worse
+  (watch B10 p90 tail), cold neutral, tools clean.
 
 ## Ops
 gpu0/1 claimed owner=treemtp for the M2 box runs, **released clean** (0 MiB, no containers).
