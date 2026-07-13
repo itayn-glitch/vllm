@@ -421,9 +421,16 @@ class ModelCudaGraphManager(CudaGraphManager):
         has_lora: bool = False,
         use_aux_hidden_state_outputs: bool = False,
         lora_capture_hook: Callable[[int, int, int], None] | None = None,
+        capture_attn_hook: Callable[[Any, int, int], None] | None = None,
         progress_bar_desc: str = "Capturing CUDA graphs",
     ) -> dict[BatchExecutionDescriptor, AttentionStatePair]:
-        """Capture CUDA graphs for model forward pass."""
+        """Capture CUDA graphs for model forward pass.
+
+        ``capture_attn_hook(attn_metadata, num_reqs, num_tokens)`` (tree-MTP)
+        lets the runner attach an extra attention input (the per-seq qq_bias
+        buffer) to the captured kernel so a data-dependent route is recorded
+        into the graph; contents are rewritten per real replay.
+        """
         self.use_aux_hidden_state_outputs = use_aux_hidden_state_outputs
         if self.use_breakable_cg:
             self.init_breakable_cg_runner(model)
@@ -470,6 +477,10 @@ class ModelCudaGraphManager(CudaGraphManager):
                 kv_cache_config,
                 skip_attn=(desc.cg_mode == CUDAGraphMode.PIECEWISE),
             )
+
+            # Tree-MTP: record the qq_bias route into the captured decode kernel.
+            if capture_attn_hook is not None and attn_metadata is not None:
+                capture_attn_hook(attn_metadata, num_reqs, num_tokens)
 
             # Capture with dummy rows marked as padding.
             input_buffers.is_padding.fill_(True)

@@ -736,6 +736,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 has_lora=self.lora_config is not None,
                 use_aux_hidden_state_outputs=self.use_aux_hidden_state_outputs,
                 lora_capture_hook=create_lora_capture_hook(self.lora_config, self),
+                capture_attn_hook=self._tree_capture_attn_hook,
             )
             if self.speculator is not None:
                 self.speculator.capture(attn_states)
@@ -1100,6 +1101,40 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             return
         torch.accelerator.synchronize()
         self._wonderful_timing_log(stage, started_at, **fields)
+
+    def _tree_capture_attn_hook(self, attn_metadata, num_reqs, num_tokens) -> None:
+        """Capture-time hook: attach the persistent qq_bias buffer to the
+        decode graph at the tree verify bucket (q = num_rows) so the captured
+        attention kernel records the qq_bias route. Contents are rewritten each
+        real verify step. No-op unless tree-MTP is on and this is the bucket."""
+        if not envs.VLLM_WONDERFUL_TREE_MTP:
+            return
+        spec = self.speculator
+        shape = getattr(spec, "_tree_shape", None)
+        if shape is None or not isinstance(attn_metadata, dict):
+            return
+        if num_reqs <= 0 or num_tokens // num_reqs != shape.num_rows:
+            return
+        if getattr(self, "_tree_qq_bias_buf", None) is None:
+            self._tree_qq_bias_buf = torch.zeros(
+                self.max_num_reqs * shape.num_rows,
+                shape.num_rows,
+                dtype=torch.float32,
+                device=self.device,
+            )
+        bias = self._tree_qq_bias_buf[: num_reqs * shape.num_rows]
+        for md in attn_metadata.values():
+            if md.__class__.__name__ == "TritonAttentionMetadata":
+                md.qq_bias = bias
+        if envs.VLLM_WONDERFUL_TREE_MTP_DEBUG:
+            import sys as _s
+
+            print(
+                f"TREEDBG-CAPHOOK attached qq_bias at decode bucket "
+                f"num_reqs={num_reqs} num_tokens={num_tokens}",
+                file=_s.stderr,
+                flush=True,
+            )
 
     def _tree_capture_stub(self, input_batch, attn_metadata) -> None:
         """Attach the persistent qq_bias buffer during a tree-bucket capture
