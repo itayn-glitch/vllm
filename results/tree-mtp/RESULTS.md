@@ -1,4 +1,4 @@
-# tree-MTP — RESULTS.md (M0 + M1)
+# tree-MTP — RESULTS.md (M0 + M1 + M3-first graph spike)
 
 Deliverables: `DESIGN.md` (M0), this file (M0 audit + M1 sim-validated shape freeze),
 `sim_static.py` / `sim_perlevel.py` (M1 code), `sim_perlevel_results.json`,
@@ -66,10 +66,51 @@ reproduces CEILING exactly — Q24 → **E[acc] 3.301, passes_p50@15 = 3 (saves 
 5. Q=28 [7,7,7,7] would add ~0.1 pass but needs q=29 rows / 696-row scratch — not worth the
    larger graph vs the Q≤24 budget; stay at 24.
 
+## M3-first GRAPH SPIKE — RUN (coordinator-approved; gpu0/1 claimed owner=treemtp,
+released clean; S3 `results/tree-mtp/spike/{spike_q25_graph.py,out_A/B/C.json,spike.log}`)
+
+Method: real spec engine (gemma4_mtp, dp-router-v531 image, single engine, cuda graphs ON,
+ctx 9.6k, 160 greedy steps). K=24 chain ⇒ every decode step is a q=25 uniform-decode
+verify = the exact graph/kernel shape a 24-node D4 tree uses (verify cost depends on q,
+not mask contents). Spike-scoped in-process monkeypatch raises the 3D-verifier q-cap;
+scratch via ROWS env (+ the auto-invariant `max_num_seqs×(K+1)`).
+
+**Graphed step_p50 (ms) — CUDA-event timed `runner.execute_model`:**
+
+| arm | q | verify path | B=1 | B=10 | B=1 p90 | B=10 p90 |
+|---|---|---|---|---|---|---|
+| A: chain-K4 stock (control) | 5 | 3D split-KV | **17.39** | **20.42** | 17.4 | 23.6 |
+| B: K24, stock q-cap (fallback) | 25 | 2D unified | 36.23 | 38.57 | 36.6 | 69.2 |
+| C: K24, cap=25 + ROWS=600 | 25 | 3D split-KV | **21.04** | **29.02** | 21.3 | 53.6 |
+
+Findings:
+1. **GATE PASS.** Arm C's step (which still carries **24** draft levels vs a real D4 tree's
+   4) is 21.0/29.0 ms — the q=25 verify component is ≈14–20 ms, well ≤ the ~25 ms gate.
+   Control arm A reproduces the CEILING/adaptive-K graphed anchor (17.4/20.4 ≈ 18/20 ms).
+2. **The 3D cap raise is REQUIRED and works at q=25:** identical config except cap 8→25
+   cuts the step 36.2→21.0 (B1, −15.2) / 38.6→29.0 (B10, −9.6). The 2D fallback would eat
+   the prize (tree step 36–39 ms ⇒ net +20…+40 ms vs chain).
+3. **q25-vs-q5 3D-verifier delta (coordinator ask):** arm C − arm A = +3.65 ms @B1 /
+   +8.6 ms @B10 — and that delta INCLUDES 20 extra draft levels, so the pure width cost of
+   the 3D verifier at q=25 is small at B1 (≈1–3 ms) and moderate at B10 (bounded ≤8.6).
+4. **Capture cost ≈ FREE:** init wall ~230 s in ALL arms (q=25/600-row capture adds ~0);
+   memory 73.1 vs 69.4 GiB (+3.7 GiB for the K24 config incl. 600-row scratch).
+5. **Net-TTFS projection** (ceiling model, chain 4 passes → tree 3 at first speech), using
+   the conservative bound tree_step ≤ arm-C step: B=1: 3×21.04 − 4×17.39 = **−6.5 ms**
+   worst-case; correcting for the 20 extra draft levels (A→C total delta 3.65 ms ⇒ per-level
+   ≲0.2 ms graphed) the realistic tree step ≈ 18 ms ⇒ **≈ −17 ms — on the CEILING prediction**.
+   B=10: worst-case bound +5.4 ms, draft-corrected ≈ **−10…−13 ms** (vs CEILING −20; the B10
+   width cost is real). p90 tails at B10 (53.6 vs 23.6) need attention in M2/M4.
+6. Caveats: route counters read 0 (introspection path wrong — path attribution rests on the
+   cap-flip delta, which is unambiguous); spike did NOT byte-check outputs (M2's job);
+   B10 was closed-loop 10-seq batches, near-uniform decode.
+
 ## Milestone status
 - **M0 DESIGN.md — DONE** (feasible build; kernel hook exists; blocker priced).
 - **M1 shape freeze — DONE**: `W=[6,6,6,6]`, D4, q=25, E[acc] 3.24, saves 1 pass p50,
   ~0.97 mean passes saved (≈95% of ceiling).
-- **M2/M3/M4 — GATED** on the DESIGN §7 graph spike (graphed q=25 verify ≤ ~25 ms). Lane
-  STOPS here at a priced blocker per the mandate; recommended next action = 1-GPU-hour
-  M3-first graph spike, not the multi-day M2 build.
+- **M3-first graph spike — DONE, GATE PASS**: graphed q=25 verify lands ≈14–20 ms with the
+  3D cap raised (required); capture free; projected net TTFS ≈ −17 ms @B1 / −10…−13 @B10.
+- **M2 (engine prototype: tree rollout + qq_bias mask + strict accept, byte-identity) and
+  M4 (version-bench A/B vs chain-K4 v5.3.1) — UNBLOCKED, next.** M2 must also production-ize
+  the cap/scratch changes with regression tests (spike used a dev monkeypatch).
