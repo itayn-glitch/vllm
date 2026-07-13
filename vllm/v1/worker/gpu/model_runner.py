@@ -1111,6 +1111,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             return
         num_reqs = input_batch.num_reqs
         ntok = input_batch.num_tokens_after_padding
+        if envs.VLLM_WONDERFUL_TREE_MTP_DEBUG:
+            import sys as _s
+
+            print(
+                f"TREEDBG-CAP dummy bucket num_reqs={num_reqs} ntok={ntok} "
+                f"per_req={ntok / max(num_reqs, 1):.2f} num_rows={shape.num_rows} "
+                f"fire={num_reqs > 0 and ntok // max(num_reqs, 1) == shape.num_rows}",
+                file=_s.stderr,
+                flush=True,
+            )
         if num_reqs <= 0 or ntok // num_reqs != shape.num_rows:
             return  # not the q=num_rows verify bucket (e.g. 1-token draft capture)
         if getattr(self, "_tree_qq_bias_buf", None) is None:
