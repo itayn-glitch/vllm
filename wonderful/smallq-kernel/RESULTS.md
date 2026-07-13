@@ -275,3 +275,43 @@ gate (−15ms @c20) is only met by the quality-failed fp8 mode.
 - Artifacts: results/smallq-kernel/M0/{...}; M1/{smallq_triton.py,m1_test.py,m1_sweep.py,
   m1_test.json,RESULTS.md}; M2/{m2_probe.py,m2_probe2.py,m2_gate.py,m2_l2check.py,m2_gate.json,
   m2_probe2.json}. Branch opt/smallq-flash-global (base act2m7-promoted d0efef9).
+
+## M7-confirm — volume-gated bf16 (config `smallq-vg-bf16`) ✅ PROMOTE-CANDIDATE (2026-07-13; S3 results/smallq-kernel/M7-confirm/)
+Config = M6 bf16 route + ONE added dispatch condition: `b · max_seqlen_k ≤ VLLM_WONDERFUL_SMALLQ_GLOBAL_MAX_VOL`
+(default 65536). Threshold reasoning: the c8 win comes from b≈4 mixed launches (~44k tok); the c20/c10
+launch is b≈10 (~96k+); 64k admits b≤5 @ ~11k ctx and blocks b≥6. Coordinator's ~16k suggestion was
+retuned upward from the M6 op-table — 16k would have blocked the b≈4 launches that carry the c8 win.
+
+A/B (2 seeds, zero-confound, dp-router-v531 DP2, 0/2400 fails):
+| gate | requirement | measured | verdict |
+|---|---|---|---|
+| warm c1 p50 | ≈−10ms class | **−11.4ms (−11.0%)**, seeds −10.8/−11.2% | ✅ |
+| warm c8 p50 | ≈−10ms class | **−13.7ms (−8.8%)**, seeds −7.2/−10.5% | ✅ |
+| warm c20 p50 | within ±2ms of baseline | **+1.2ms (+0.6%)**, seeds +2.3/−1.1% | ✅ |
+| p95 | not worse | c1 −8.0% / c8 −4.1% / c20 −0.7% (ttft p95 all better) | ✅ |
+| cold | sanity | −0.1/−1.4/−0.4% (noise) | ✅ |
+| tools | clean | 0 non-200, deltas 12/12+60/60; c8 tool-TTFT 163.8 vs 160.9 ≈ tie (c1 n=12 cell swings ±20-37ms across ALL rounds incl. base-vs-base — documented small-n noise cell) | ✅ |
+| accept-len | identical | spec-decode counters bit-equal | ✅ |
+| **gate-leak check** | fires>0 small launches, 0 big | **dev-log probe (every fire logged w/ nseqs+vol): c1 probe 792 fires; c10 probe 22 fires, max fired vol=33,891 ≤ 65,536, nseqs≤3 — EVERY fired launch respected the volume gate; b≈10 launches never fired.** The bench fireprobe's c1 delta=0 was a ×100 log-granularity artifact, resolved by this probe. | ✅ |
+
+**Teacher matrix: cited from M6 (PASS 0.8726 ≥ 0.8704, no tool_call dip) — no rerun needed.** Reasoning:
+the volume predicate only SHRINKS the set of launches that use the bf16 kernel (a subset of M6's
+100%-exposure run: same arithmetic, same kernel, same split policy; the fired shapes b≤5/q∈[32,256)
+are contained in M6's exposure which covered all shapes at every position). Every position not routed
+to the kernel is computed by the incumbent path itself. No new kernel/position combination exists, so
+M6's adjudication transfers.
+
+### 🚢 PROMOTION CANDIDATE `smallq-vg-bf16` — env config for the next image bake
+| env | value | note |
+|---|---|---|
+| `VLLM_WONDERFUL_SMALLQ_GLOBAL` | `1` | master gate; **rollback knob: set `0` = instant runtime revert to M7 route, no image change** |
+| `VLLM_WONDERFUL_SMALLQ_GLOBAL_MODE` | `bf16` (default) | `fp8` = experiment-only speed ceiling (teacher-FAILED, never ship) |
+| `VLLM_WONDERFUL_SMALLQ_GLOBAL_MIN_Q` | `32` (default) | bucket lower bound |
+| `VLLM_WONDERFUL_SMALLQ_GLOBAL_MAX_Q` | `256` (default) | bucket upper bound; ≥256 stays on M7 |
+| `VLLM_WONDERFUL_SMALLQ_GLOBAL_MAX_VOL` | `65536` (default) | volume gate (tokens = b·max_seqlen_k); second rollback knob: `0` disables route entirely |
+| `PYTHONPATH` | must include `/opt/fa4` | FA4 CuTeDSL tree (already baked in v6-lineage images) |
+| `FLASH_ATTENTION_CUTE_DSL_CACHE_ENABLE=1` + `_DIR` | as v6 | JIT prewarm absorption (first fire compiles; prewarm/settle absorbs) |
+Code: branch `opt/smallq-flash-global` — 2 files changed vs v5.3.1 (`triton_attn.py` additive dispatch
+block + `envs.py` 5 entries) + 1 new file (`vllm/v1/attention/ops/smallq_global_prefill.py`). The
+box-side additive patcher (`m3_patch.py` + `dispatch_block.py.txt`) reproduces the exact overlay onto
+the baked v5.3.1 files. Image prerequisite: fa4 tree at /opt/fa4 (as in dp-router-v6's bake).
