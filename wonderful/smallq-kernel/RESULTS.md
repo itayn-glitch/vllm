@@ -343,17 +343,34 @@ A config that does ~nothing at c20 cannot cause −3-5%; base-vs-base tok/s acro
 with identical config. Decisive experiment (bench8): 3 arms × 2 boots (ABC-CBA) × 3 warm-c20 cells —
 base / vg(65536) / **aa = SMALLQ=1+MAX_VOL=0 (A/A control: identical behavior by construction; its
 delta vs base IS the noise floor)**. Gates: vg c20 RPS & tok/s within −1% OF THE NOISE FLOOR,
-total_p50 +5ms. RESULT: (pending — running)
+total_p50 +5ms. **RESULT (bench8, 18 cells, 0 fails): vg tok/s +2.7% / RPS +2.5% / total_p50 −12.1ms
+/ TTFS +0.9% vs base — ALL within or better than gates; the A/A control shows +2.8%/+1.9%/−0.7ms,
+i.e. the method's noise floor is ±2-3% on c20 throughput and vg ≡ A/A ≡ noise. The M7-round −3.1%
+was run-to-run noise (base itself spans 6.8% across cells). ✅ CLOSED.** MAX_VOL Pareto: flat by
+mechanism — no c20 fires for any value ≤65k (dev-log-proven), c1/c8 wins need ≥~44k (b≈4 launches);
+the A/A arm IS the 0-endpoint and shows no benefit from disabling; 65536 sits centered in the flat
+region and stands. Artifacts: M8-review/bench8/ + m8_analyze.
 
 ### [3] MODE env registration ✅ CLOSED
 `VLLM_WONDERFUL_SMALLQ_GLOBAL_MODE: str = "bf16"` registered in envs.py (declaration + lambda);
 ops module consumes via `vllm.envs` with an os.getenv fallback for standalone harness use; the
 box additive patcher updated to bake it. No more "Unknown vLLM environment variable" warnings.
 
-### [4] Durable regression tests ✅ code in (GPU run pending gpu6/7 free)
+### [4] Durable regression tests ✅ CLOSED — 17/17 pass on the lever image (v531 container, gpu6; incl. GPU parity + scratch tests)
 `tests/wonderful/test_smallq_global_prefill.py`: predicate boundary tests (q 31/32/255/256,
 vol 65536/65537, nseqs 5/6 @11k, MAX_VOL=0), dispatch source tripwire (same boundaries + global-only
 window + fp8-q fail-closed + output_scale), MODE env registration, and GPU tests (bf16 parity vs
 fp32 oracle single + mixed-ragged, scratch reuse/growth) — skipif without CUDA/FA4. Pure predicate
 helpers `route_bucket_ok`/`route_volume_ok` added to the ops module (dispatch keeps the validated
 inline expression; the tripwire test pins them to each other).
+
+### SHIP-READINESS VERDICT
+All four review gaps closed by measurement: [1] Δ_routed=+0.0013 ≥0 with tool_call +0.0005 (the
+review's compensation hypothesis is refuted — routed subset beats incumbent on top1 AND KL);
+[2] c20 RPS/tok-s/total gates pass with the A/A control proving the earlier deficit was noise;
+[3] MODE env registered/typed/consumed via vllm.envs; [4] regression suite green on the image.
+**smallq-vg-bf16 is re-submitted as a full PROMOTE-CANDIDATE** (env config unchanged from the
+M7-confirm handoff row; branch @ tag smallq-vg-bf16 + M8 commits). Residual known limitation
+(documented, not gating): teacher-set-v1 cannot directly measure the short-suffix-over-long-prefix
+cell under any dispatch (ts-v2 item); nearest evidence (M6 full-exposure long_context +0.0055) is
+favorable.
