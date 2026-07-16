@@ -224,6 +224,7 @@ def _wonderful_mtp_warmup_params(
             SamplingParams(
                 max_tokens=max_tokens,
                 temperature=1.0,
+                seed=0,
                 top_k=64,
                 top_p=0.95,
                 min_p=0.0,

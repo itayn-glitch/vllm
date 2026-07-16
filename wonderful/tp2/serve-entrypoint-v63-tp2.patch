@@ -1,0 +1,64 @@
+--- a/usr/local/bin/serve-entrypoint.sh
++++ b/usr/local/bin/serve-entrypoint.sh
+@@ -15,6 +15,9 @@
+ PORT="${PORT:-8000}"                              # router listen port (Together health/API)
+ GPU_COUNT="${GPU_COUNT:-1}"                       # DP degree = number of GPUs given to the container
+ BACKEND_BASE_PORT="${BACKEND_BASE_PORT:-8100}"
++TENSOR_PARALLEL_SIZE="${TENSOR_PARALLEL_SIZE:-1}"
++KV_CACHE_DTYPE="${KV_CACHE_DTYPE:-fp8_e4m3}"
++CHAT_TEMPLATE="${CHAT_TEMPLATE:-}"
+ MAX_NUM_SEQS="${MAX_NUM_SEQS:-24}"   # 16->24 measured 2026-07-10: c30 TTFS -9%, c30 TTFT p95 -23%, no low-rung cost
+ MAX_MODEL_LEN="${MAX_MODEL_LEN:-32768}"
+ 
+@@ -97,7 +99,7 @@
+   # P0 fix 2026-07-09: without these, ANY tool call 400s (voice agents need tools)
+   --enable-auto-tool-choice
+   --tool-call-parser gemma4
+-  --kv-cache-dtype fp8_e4m3
++  --kv-cache-dtype "${KV_CACHE_DTYPE}"
+   --attention-backend TRITON_ATTN
+   --no-enable-flashinfer-autotune
+   --max-num-seqs "${MAX_NUM_SEQS}"
+@@ -108,6 +111,13 @@
+   "${EXTRA_SERVE[@]}"
+ )
+ 
++if [ "$TENSOR_PARALLEL_SIZE" -gt 1 ]; then
++  serve_args+=(--tensor-parallel-size "$TENSOR_PARALLEL_SIZE")
++fi
++if [ -n "$CHAT_TEMPLATE" ]; then
++  serve_args+=(--chat-template "$CHAT_TEMPLATE")
++fi
++
+ # Optional A/B knob (default OFF — do NOT bake): gemma4 reasoning parser for
+ # thinking-mode SSE (`reasoning_content` deltas). WARNING: with a reasoning
+ # parser configured the lazy-parser guard (60ec09593) engages the per-token
+@@ -134,13 +144,22 @@
+ on_term() { got_term=1; shutdown; }
+ trap on_term TERM INT
+ 
+-for i in $(seq 0 $((GPU_COUNT - 1))); do
+-  wport=$((BACKEND_BASE_PORT + i))
+-  echo "[entrypoint] starting worker $i on GPU $i, port $wport"
+-  CUDA_VISIBLE_DEVICES=$i vllm serve "${MODEL}" --port "$wport" "${serve_args[@]}" \
+-    > >(sed -u "s/^/[w$i] /") 2>&1 &
++if [ "$TENSOR_PARALLEL_SIZE" -gt 1 ]; then
++  visible_devices=$(seq -s, 0 $((TENSOR_PARALLEL_SIZE - 1)))
++  echo "[entrypoint] starting TP${TENSOR_PARALLEL_SIZE} worker on GPUs $visible_devices, port $BACKEND_BASE_PORT"
++  CUDA_VISIBLE_DEVICES="$visible_devices" vllm serve "${MODEL}" \
++    --port "$BACKEND_BASE_PORT" "${serve_args[@]}" \
++    > >(sed -u 's/^/[tp] /') 2>&1 &
+   pids+=($!)
+-done
++else
++  for i in $(seq 0 $((GPU_COUNT - 1))); do
++    wport=$((BACKEND_BASE_PORT + i))
++    echo "[entrypoint] starting worker $i on GPU $i, port $wport"
++    CUDA_VISIBLE_DEVICES=$i vllm serve "${MODEL}" --port "$wport" "${serve_args[@]}" \
++      > >(sed -u "s/^/[w$i] /") 2>&1 &
++    pids+=($!)
++  done
++fi
+ 
+ echo "[entrypoint] starting session-sticky router on :$PORT ($GPU_COUNT backend(s))"
+ export GPU_COUNT PORT BACKEND_BASE_PORT

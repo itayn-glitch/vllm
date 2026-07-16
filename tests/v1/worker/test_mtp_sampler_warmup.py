@@ -27,6 +27,7 @@ def test_production_sampler_warmup_params_are_exact():
     assert req_id_prefix == "_wonderful_production_sampler"
     assert params.max_tokens == 7
     assert params.temperature == 1.0
+    assert params.seed == 0
     assert params.top_k == 64
     assert params.top_p == 0.95
     assert params.min_p == 0.0
