@@ -40,12 +40,13 @@ _WONDERFUL_LONG_WARMUP_DEFAULT_TOKENS = 11264
 
 
 def _wonderful_long_warmup() -> bool:
-    """Master gate for the Wonderful long-prefill + greedy MTP warmup passes.
+    """Master gate for Wonderful long-prefill and MTP warmup passes.
 
     DEFAULT OFF. Enabled with ``VLLM_WONDERFUL_LONG_WARMUP=1``. When on, warmup
-    force-JITs the long (~11k-token) prefill kernels and the greedy MTP
-    draft/verify decode kernels (q=1 and q=decode_query_len) across the CUDA
-    graph capture buckets, so the first real request pays zero Triton-JIT.
+    force-JITs the long (~11k-token) prefill kernels and both greedy and
+    production-sampling MTP draft/verify decode kernels (q=1 and
+    q=decode_query_len) across the CUDA graph capture buckets, so the first
+    real request pays zero Triton-JIT.
     """
     return bool(int(os.getenv("VLLM_WONDERFUL_LONG_WARMUP", "0")))
 
@@ -207,19 +208,50 @@ def run_long_prefill_warmup(
     return True
 
 
-def run_greedy_mtp_decode_warmup(
+def _wonderful_mtp_warmup_params(
+    decode_query_len: int,
+) -> list[tuple[str, str, SamplingParams]]:
+    max_tokens = decode_query_len + 2
+    return [
+        (
+            "greedy",
+            "_wonderful_greedy",
+            SamplingParams(max_tokens=max_tokens, temperature=0.0),
+        ),
+        (
+            "production sampler",
+            "_wonderful_production_sampler",
+            SamplingParams(
+                max_tokens=max_tokens,
+                temperature=1.0,
+                top_k=64,
+                top_p=0.95,
+                min_p=0.0,
+                presence_penalty=0.0,
+                frequency_penalty=0.0,
+                repetition_penalty=1.0,
+            ),
+        ),
+    ]
+
+
+def run_mtp_decode_warmup(
     model_runner: GPUModelRunner,
     worker_execute_model: Callable[[SchedulerOutput], Any],
     worker_sample_tokens: Callable[[GrammarOutput | None], Any],
     batch_sizes: list[int],
+    sampling_params: SamplingParams,
+    req_id_prefix: str,
+    label: str,
 ) -> bool:
-    """Warm the greedy (temperature=0.0) MTP draft/verify decode kernels.
+    """Warm MTP draft/verify decode kernels for one sampling contract.
 
     ``for_sampler_warmup`` uses temperature=0.9, so the greedy fast-path
     (``Sampler.is_greedy_fastpath_eligible`` and the greedy branch of the
-    rejection sampler) is otherwise never JIT'd before serving. For each capture
-    bucket this prefills ``batch_size`` requests then runs a q=decode_query_len
-    spec-decode verify step and a q=1 decode step, all greedy.
+    rejection sampler) and the exact production top-k/top-p specialization need
+    dedicated coverage. For each capture bucket this prefills ``batch_size``
+    requests, then runs a q=decode_query_len spec-decode verify step and a q=1
+    decode step.
     """
     if model_runner.is_pooling_model:
         return False
@@ -251,8 +283,6 @@ def run_greedy_mtp_decode_warmup(
     available_blocks = model_runner.kv_cache_config.num_blocks - 1
     max_reqs_by_mem = max(1, available_blocks // max(1, max_blocks_per_req))
 
-    sampling_params = SamplingParams(max_tokens=decode_query_len + 2, temperature=0.0)
-
     warmed_any = False
     for batch_size in batch_sizes:
         if batch_size > max_reqs_by_mem:
@@ -264,7 +294,7 @@ def run_greedy_mtp_decode_warmup(
             )
             continue
 
-        req_ids = [f"_wonderful_greedy_{batch_size}_{i}_" for i in range(batch_size)]
+        req_ids = [f"{req_id_prefix}_{batch_size}_{i}_" for i in range(batch_size)]
         next_block_id = 1
 
         def _alloc_blocks(num_blocks: int) -> list[int]:
@@ -274,12 +304,13 @@ def run_greedy_mtp_decode_warmup(
             return block_ids
 
         logger.info(
-            "Warming Wonderful greedy MTP decode (q=1 and q=%d) for batch_size=%d.",
+            "Warming Wonderful %s MTP decode (q=1 and q=%d) for batch_size=%d.",
+            label,
             decode_query_len,
             batch_size,
         )
 
-        # Step 1: greedy prefill of `batch_size` requests.
+        # Step 1: prefill `batch_size` requests with the selected contract.
         new_reqs = [
             NewRequestData(
                 req_id=req_ids[i],
@@ -302,7 +333,7 @@ def run_greedy_mtp_decode_warmup(
         worker_execute_model(prefill_output)
         worker_sample_tokens(None)
 
-        # Step 2: greedy q=decode_query_len spec-decode verify step.
+        # Step 2: q=decode_query_len spec-decode verify step.
         verify_new_block = any(decode_block_deltas)
         verify_cached = CachedRequestData.make_empty()
         verify_cached.req_ids = list(req_ids)
@@ -326,7 +357,7 @@ def run_greedy_mtp_decode_warmup(
         worker_execute_model(verify_output)
         worker_sample_tokens(None)
 
-        # Step 3: greedy q=1 decode step (single accepted token).
+        # Step 3: q=1 decode step (single accepted token).
         q1_new_block = any(q1_block_deltas)
         q1_cached = CachedRequestData.make_empty()
         q1_cached.req_ids = list(req_ids)
@@ -673,7 +704,7 @@ def warmup_kernels(
     cleanup_output.finished_req_ids = set(req_ids)
     worker_execute_model(cleanup_output)
 
-    # Wonderful long-prefill + greedy MTP warmup (env-gated, DEFAULT OFF).
+    # Wonderful long-prefill + MTP warmup (env-gated, DEFAULT OFF).
     # Runs after the short-warmup requests above are freed so their KV blocks
     # are reusable. The KV connector stays disabled for these passes.
     if _wonderful_long_warmup() and not model_runner.is_pooling_model:
@@ -683,12 +714,19 @@ def warmup_kernels(
             worker_sample_tokens,
             _wonderful_long_warmup_prefill_tokens(),
         )
-        run_greedy_mtp_decode_warmup(
-            model_runner,
-            worker_execute_model,
-            worker_sample_tokens,
-            _long_warmup_capture_batch_sizes(model_runner),
-        )
+        batch_sizes = _long_warmup_capture_batch_sizes(model_runner)
+        for label, req_id_prefix, sampling_params in _wonderful_mtp_warmup_params(
+            model_runner.decode_query_len
+        ):
+            run_mtp_decode_warmup(
+                model_runner,
+                worker_execute_model,
+                worker_sample_tokens,
+                batch_sizes,
+                sampling_params,
+                req_id_prefix,
+                label,
+            )
 
     model_runner.kv_connector.set_disabled(False)
     torch.accelerator.synchronize()
