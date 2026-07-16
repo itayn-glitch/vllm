@@ -1,16 +1,17 @@
 --- a/usr/local/bin/serve-entrypoint.sh
 +++ b/usr/local/bin/serve-entrypoint.sh
-@@ -15,6 +15,9 @@
+@@ -15,6 +15,10 @@
  PORT="${PORT:-8000}"                              # router listen port (Together health/API)
  GPU_COUNT="${GPU_COUNT:-1}"                       # DP degree = number of GPUs given to the container
  BACKEND_BASE_PORT="${BACKEND_BASE_PORT:-8100}"
 +TENSOR_PARALLEL_SIZE="${TENSOR_PARALLEL_SIZE:-1}"
 +KV_CACHE_DTYPE="${KV_CACHE_DTYPE:-fp8_e4m3}"
 +CHAT_TEMPLATE="${CHAT_TEMPLATE:-}"
++PROFILER_CONFIG="${PROFILER_CONFIG:-}"
  MAX_NUM_SEQS="${MAX_NUM_SEQS:-24}"   # 16->24 measured 2026-07-10: c30 TTFS -9%, c30 TTFT p95 -23%, no low-rung cost
  MAX_MODEL_LEN="${MAX_MODEL_LEN:-32768}"
  
-@@ -97,7 +99,7 @@
+@@ -97,7 +100,7 @@
    # P0 fix 2026-07-09: without these, ANY tool call 400s (voice agents need tools)
    --enable-auto-tool-choice
    --tool-call-parser gemma4
@@ -19,7 +20,7 @@
    --attention-backend TRITON_ATTN
    --no-enable-flashinfer-autotune
    --max-num-seqs "${MAX_NUM_SEQS}"
-@@ -108,6 +111,13 @@
+@@ -108,6 +112,16 @@
    "${EXTRA_SERVE[@]}"
  )
  
@@ -29,11 +30,14 @@
 +if [ -n "$CHAT_TEMPLATE" ]; then
 +  serve_args+=(--chat-template "$CHAT_TEMPLATE")
 +fi
++if [ -n "$PROFILER_CONFIG" ]; then
++  serve_args+=(--profiler-config "$PROFILER_CONFIG")
++fi
 +
  # Optional A/B knob (default OFF — do NOT bake): gemma4 reasoning parser for
  # thinking-mode SSE (`reasoning_content` deltas). WARNING: with a reasoning
  # parser configured the lazy-parser guard (60ec09593) engages the per-token
-@@ -134,13 +144,22 @@
+@@ -134,13 +148,22 @@
  on_term() { got_term=1; shutdown; }
  trap on_term TERM INT
  
